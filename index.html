@@ -1,0 +1,2259 @@
+<!doctype html>
+<!-- PROTOTYPE - NOT FOR PRODUCTION -->
+<!-- Question: 體感傾斜站位加上「卡~~~」集氣與「配！」發射的節奏，搭配高空俯視街道的落點預判，在 60 秒內是否夠欠揍、夠好笑且讓人想再來一局？ -->
+<!-- Date: 2026-12-26 -->
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>卡~~~配！屋頂吐痰大賽</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: #10131d;
+    overflow: hidden;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    font-variant-numeric: tabular-nums;
+  }
+  canvas {
+    display: block;
+    margin: 0 auto;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script src="config.js"></script>
+<script>
+'use strict';
+
+// ---- Built to be checked ----------------------------------------------------------------
+const params = new URLSearchParams(location.search);
+const tune = new Proxy({}, { get: (_, k) => CONFIG[k].value }); // live: tune.speed is CONFIG.speed.value
+const STEP = 1 / 60;            // simulation step in seconds; motion is per second, never per frame
+const PW = 180, PH = 320;       // low-res retro pixel buffer (9:16 portrait)
+const SCALE = 3;                // crisp integer blit onto display canvas
+const W = PW * SCALE, H = PH * SCALE; // 540 x 960 logical display coords for crisp Traditional Chinese text
+const PIXEL = true;             // pixelated rendering enforced
+const FONT = '"Microsoft JhengHei", "PingFang TC", "Noto Sans TC", monospace, sans-serif';
+const TITLE = '卡~~~配！屋頂吐痰大賽';
+const CONTROLS = [
+  '移動：手機左右傾斜 / 拖曳 / 方向鍵',
+  '集氣：喊「卡~~~」/ 長按螢幕或空白鍵',
+  '發射：喊「配！」(停頓0.25秒) / 放開',
+  '1秒最多吐1口 (可立刻集氣) · P暫停 · M靜音'
+];
+const clock = window.GAME_CLOCK || { now: () => performance.now() / 1000 };
+const CHEAP = params.get('render') === 'cheap';
+let seed;
+function rng() { // mulberry32; deterministic seeded PRNG for all gameplay randomness
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const events = [];
+
+// ---- Character Profiles (v2 extensibility) ----------------------------------------------
+const CHARACTER_PROFILES = {
+  ah_hao: {
+    id: 'ah_hao',
+    name: '阿豪',
+    moveSpeedMult: 1.0,
+    chargeSpeedMult: 1.0,
+    spitRadiusMult: 1.0,
+    specialType: 'mega_green',
+    palette: {
+      hair: '#1e1b24',
+      hairHi: '#3d3748',
+      skin: '#f2c19c',
+      skinShade: '#d99973',
+      skinFlush: '#e24b4b',
+      skinMega: '#6de354',
+      skinMegaShade: '#3da832',
+      shirt: '#f4f1e6',
+      shirtShade: '#c8c4b5',
+      vest: '#2c598c',
+      vestDark: '#1b3859',
+      collar: '#d9483b',
+      pants: '#283142'
+    }
+  }
+};
+const ACTIVE_CHAR = CHARACTER_PROFILES.ah_hao;
+
+// ---- Screen & Offscreen Pixel Buffer ----------------------------------------------------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const pcan = document.createElement('canvas');
+pcan.width = PW; pcan.height = PH;
+const pctx = pcan.getContext('2d');
+pctx.imageSmoothingEnabled = false;
+
+let dispScale = 1;
+function fit() {
+  const k = Math.min(innerWidth / W, innerHeight / H);
+  dispScale = Math.max(0.4, k);
+  const dpr = Math.min(2, devicePixelRatio || 1);
+  const r = CHEAP ? Math.max(1, k) : k * dpr;
+  canvas.width = Math.round(W * r);
+  canvas.height = Math.round(H * r);
+  canvas.style.width = Math.round(W * k) + 'px';
+  canvas.style.height = Math.round(H * k) + 'px';
+  canvas.style.marginTop = Math.max(0, Math.floor((innerHeight - H * k) / 2)) + 'px';
+  canvas.style.imageRendering = 'pixelated';
+  ctx.setTransform(r, 0, 0, r, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+}
+addEventListener('resize', fit);
+fit();
+
+function pRect(x, y, w, h, c) {
+  pctx.fillStyle = c;
+  pctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+}
+function pLine(x0, y0, x1, y1, c) {
+  x0 = Math.round(x0); y0 = Math.round(y0);
+  x1 = Math.round(x1); y1 = Math.round(y1);
+  pctx.fillStyle = c;
+  const dx = Math.abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+  const dy = -Math.abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+  let err = dx + dy;
+  for (;;) {
+    pctx.fillRect(x0, y0, 1, 1);
+    if (x0 === x1 && y0 === y1) break;
+    const e2 = 2 * err;
+    if (e2 >= dy) { err += dy; x0 += sx; }
+    if (e2 <= dx) { err += dx; y0 += sy; }
+  }
+}
+function pPoly(pts, fill, stroke) {
+  pctx.beginPath();
+  pts.forEach((pt, i) => {
+    const px = Math.round(pt[0]), py = Math.round(pt[1]);
+    if (i === 0) pctx.moveTo(px, py); else pctx.lineTo(px, py);
+  });
+  pctx.closePath();
+  if (fill) { pctx.fillStyle = fill; pctx.fill(); }
+  if (stroke) { pctx.strokeStyle = stroke; pctx.lineWidth = 1; pctx.stroke(); }
+}
+function pEllipse(cx, cy, rx, ry, fill) {
+  cx = Math.round(cx); cy = Math.round(cy);
+  rx = Math.max(0, Math.round(rx)); ry = Math.max(0, Math.round(ry));
+  pctx.fillStyle = fill;
+  for (let dy = -ry; dy <= ry; dy++) {
+    const t = ry > 0 ? 1 - (dy * dy) / ((ry + 0.5) * (ry + 0.5)) : 1;
+    if (t < 0) continue;
+    const half = Math.floor(Math.sqrt(t) * (rx + 0.5));
+    pctx.fillRect(cx - half, cy + dy, half * 2 + 1, 1);
+  }
+}
+function clear(c) { ctx.fillStyle = c; ctx.fillRect(0, 0, W, H); }
+function blit() {
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(pcan, 0, 0, PW, PH, 0, 0, W, H);
+}
+function text(s, x, y, size, c, align = 'center', weight = '700', stroke = null, strokeW = 4) {
+  ctx.font = `${weight} ${size}px ${FONT}`;
+  ctx.textAlign = align;
+  ctx.textBaseline = 'middle';
+  if (stroke) {
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = strokeW;
+    ctx.strokeText(s, x, y);
+  }
+  ctx.fillStyle = c;
+  ctx.fillText(s, x, y);
+}
+function panel(x, y, w, h, fill, border = '#0e1018', hi = null) {
+  ctx.fillStyle = border;
+  ctx.fillRect(Math.round(x) - 3, Math.round(y) - 3, Math.round(w) + 6, Math.round(h) + 6);
+  ctx.fillStyle = fill;
+  ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+  if (hi) {
+    ctx.fillStyle = hi;
+    ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), 3);
+  }
+}
+function toDisplayCoords(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: (clientX - rect.left) * (W / rect.width),
+    y: (clientY - rect.top) * (H / rect.height)
+  };
+}
+function toPixelCoords(clientX, clientY) {
+  const d = toDisplayCoords(clientX, clientY);
+  return { x: d.x / SCALE, y: d.y / SCALE };
+}
+
+// ---- Storage: Best Score ----------------------------------------------------------------
+const BEST_KEY = 'caapui_best_score';
+function loadBest() {
+  try {
+    const v = Number(localStorage.getItem(BEST_KEY));
+    return Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+  } catch { return 0; }
+}
+function saveBest(v) {
+  try { localStorage.setItem(BEST_KEY, String(Math.floor(v))); } catch {}
+}
+
+// ---- Layout Constants (Bottom-Foreground Half-Body POV!) --------------------------------
+// 0..22    : Top HUD bar
+// 22..44   : Distant opposite skyline & sky rim (far horizon)
+// 44..66   : Far sidewalk + tiny trees/lamps
+// 66..162  : Two-way asphalt road + zebra crosswalk + yellow divider
+// 162..196 : Near sidewalk (school front) with cast shadow spilling UP from wall
+// 196..256 : 4-story foreshortened school facade (narrow 1F top -> WIDE 4F bottom!)
+// 256..270 : Foreground concrete parapet ledge
+// 270..320 : Foreground rooftop deck + half-body POV student cropped at bottom edge
+const HUD_H = 22;
+const SKY_TOP = 22;
+const FAR_WALK_TOP = 44;
+const ROAD_TOP = 66;
+const ROAD_MID = 114;
+const ROAD_BOT = 162;
+const NEAR_WALK_TOP = 162;
+const WALL_TOP = 196;
+const WALL_BOT = 256;
+const PARAPET_Y = 256;
+const ROOF_DECK_Y = 270;
+const LAND_NEAR = 186;
+const LAND_FAR = 68;
+const ROOF_MIN_X = 24;
+const ROOF_MAX_X = 144; // keep clear of right phlegm gauge
+
+// ---- Input, Sensors & Permissions -------------------------------------------------------
+const down = new Set(), hit = new Set();
+const pressed = code => hit.has(code);
+
+const SENS_LEVELS = [
+  { key: 'low', label: '低', mult: 1.5 },
+  { key: 'mid', label: '中', mult: 1.0 },
+  { key: 'high', label: '高', mult: 0.6 }
+];
+let sensIdx = 1; // default medium
+
+const sensor = {
+  tiltAvail: false,
+  tiltGranted: false,
+  tiltGamma: 0,
+  micAvail: false,
+  micStream: null,
+  analyser: null,
+  micBuf: null,
+  micRms: 0,
+  micPeak: 0,
+  micRunningAvg: 0.02,
+  micSilentMs: 0,
+  micActiveCharge: false,
+  toastText: '',
+  toastTimer: 0,
+  requested: false
+};
+
+const pointer = {
+  active: false,
+  id: null,
+  x: 84,
+  y: 120,
+  draggingPlayer: false
+};
+
+function showToast(msg, dur = 4.0) {
+  sensor.toastText = msg;
+  sensor.toastTimer = dur;
+}
+
+function cycleSensitivity() {
+  sensIdx = (sensIdx + 1) % SENS_LEVELS.length;
+  showToast(`麥克風靈敏度：${SENS_LEVELS[sensIdx].label}`, 1.8);
+  tone(360 + sensIdx * 110, 0.07, 'square', 0.12);
+}
+
+function handleOrientation(e) {
+  if (e && typeof e.gamma === 'number' && Number.isFinite(e.gamma)) {
+    sensor.tiltAvail = true;
+    sensor.tiltGranted = true;
+    sensor.tiltGamma = e.gamma;
+  }
+}
+
+async function requestSensorsAndStart() {
+  startAudio();
+  if (sensor.requested) {
+    reset();
+    scene = 'play';
+    return;
+  }
+  sensor.requested = true;
+
+  // Start play immediately so denied/slow permission prompts never block the game!
+  reset();
+  scene = 'play';
+
+  let tiltOk = false;
+  let micOk = false;
+
+  // 1) DeviceOrientation permission (iOS Safari requires user gesture)
+  try {
+    if (typeof DeviceOrientationEvent !== 'undefined') {
+      if (typeof DeviceOrientationEvent.requestPermission === 'function') {
+        const res = await DeviceOrientationEvent.requestPermission();
+        if (res === 'granted') {
+          addEventListener('deviceorientation', handleOrientation);
+          tiltOk = true;
+          sensor.tiltGranted = true;
+        }
+      } else {
+        addEventListener('deviceorientation', handleOrientation);
+        tiltOk = false;
+      }
+    }
+  } catch {
+    tiltOk = false;
+  }
+
+  // 2) Microphone permission (local volume envelope analysis ONLY)
+  try {
+    if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: false,
+          autoGainControl: false
+        }
+      });
+      if (audio && audio.ac) {
+        const src = audio.ac.createMediaStreamSource(stream);
+        const analyser = audio.ac.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.25;
+        src.connect(analyser);
+        sensor.micStream = stream;
+        sensor.analyser = analyser;
+        sensor.micBuf = new Float32Array(analyser.fftSize);
+        sensor.micAvail = true;
+        micOk = true;
+      }
+    }
+  } catch {
+    micOk = false;
+  }
+
+  if (!micOk && !tiltOk) {
+    showToast('已啟用備援操控：拖曳/方向鍵移動 · 長按/空白鍵吐痰', 5.0);
+  } else if (!micOk) {
+    showToast('未開啟麥克風：長按螢幕或空白鍵集氣吐痰', 4.2);
+  } else {
+    showToast('喊「卡~~~」集氣、「配！」發射', 3.5);
+  }
+}
+
+function readMicRms() {
+  if (!sensor.analyser || !sensor.micBuf) return 0;
+  sensor.analyser.getFloatTimeDomainData(sensor.micBuf);
+  let sum = 0;
+  const n = sensor.micBuf.length;
+  for (let i = 0; i < n; i++) {
+    const v = sensor.micBuf[i];
+    sum += v * v;
+  }
+  return Math.sqrt(sum / n);
+}
+
+// Button hit boxes in display coordinates (W=540, H=960)
+const UI_BTNS = {
+  titleStart: { x: 130, y: 492, w: 280, h: 78 },
+  titleSens: [
+    { x: 158, y: 422, w: 68, h: 46, idx: 0 },
+    { x: 236, y: 422, w: 68, h: 46, idx: 1 },
+    { x: 314, y: 422, w: 68, h: 46, idx: 2 }
+  ],
+  hudSens: { x: 342, y: 10, w: 72, h: 44 },
+  hudMute: { x: 424, y: 10, w: 48, h: 44 },
+  hudPause: { x: 482, y: 10, w: 48, h: 44 },
+  pauseResume: { x: 130, y: 400, w: 280, h: 72 },
+  pauseRestart: { x: 130, y: 492, w: 280, h: 66 },
+  pauseSens: { x: 130, y: 578, w: 132, h: 56 },
+  pauseMute: { x: 278, y: 578, w: 132, h: 56 },
+  resultsAgain: { x: 86, y: 664, w: 368, h: 72 },
+  resultsTitle: { x: 86, y: 752, w: 368, h: 64 }
+};
+function inBox(pt, b) {
+  return pt.x >= b.x && pt.x <= b.x + b.w && pt.y >= b.y && pt.y <= b.y + b.h;
+}
+
+addEventListener('keydown', e => {
+  startAudio();
+  if (!e.repeat) {
+    down.add(e.code);
+    hit.add(e.code);
+  }
+  if (e.code === 'Digit1') sensIdx = 0;
+  if (e.code === 'Digit2') sensIdx = 1;
+  if (e.code === 'Digit3') sensIdx = 2;
+  if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
+});
+addEventListener('keyup', e => {
+  down.delete(e.code);
+  if (e.code === 'Space' && scene === 'play' && state.chargeSource === 'key') {
+    fireSpit();
+  }
+});
+addEventListener('blur', () => {
+  down.clear();
+  pointer.active = false;
+  if (scene === 'play' && state.chargeSource === 'key') fireSpit();
+});
+
+canvas.addEventListener('pointerdown', e => {
+  startAudio();
+  const dp = toDisplayCoords(e.clientX, e.clientY);
+  const pp = { x: dp.x / SCALE, y: dp.y / SCALE };
+
+  if (scene === 'title') {
+    for (const sb of UI_BTNS.titleSens) {
+      if (inBox(dp, sb)) {
+        sensIdx = sb.idx;
+        tone(360 + sensIdx * 110, 0.06, 'square', 0.12);
+        return;
+      }
+    }
+    if (inBox(dp, UI_BTNS.titleStart)) {
+      requestSensorsAndStart();
+    }
+    return;
+  }
+
+  if (scene === 'pause') {
+    if (inBox(dp, UI_BTNS.pauseResume)) { scene = 'play'; return; }
+    if (inBox(dp, UI_BTNS.pauseRestart)) { reset(); scene = 'play'; return; }
+    if (inBox(dp, UI_BTNS.pauseSens)) { cycleSensitivity(); return; }
+    if (inBox(dp, UI_BTNS.pauseMute)) { setMuted(!muted); return; }
+    return;
+  }
+
+  if (scene === 'results') {
+    if (inBox(dp, UI_BTNS.resultsAgain)) {
+      reset();
+      scene = 'play';
+    } else if (inBox(dp, UI_BTNS.resultsTitle)) {
+      reset();
+      scene = 'title';
+    }
+    return;
+  }
+
+  if (scene === 'play') {
+    if (inBox(dp, UI_BTNS.hudPause)) { scene = 'pause'; return; }
+    if (inBox(dp, UI_BTNS.hudMute)) { setMuted(!muted); return; }
+    if (inBox(dp, UI_BTNS.hudSens)) { cycleSensitivity(); return; }
+
+    pointer.active = true;
+    pointer.id = e.pointerId;
+    pointer.x = pp.x;
+    pointer.y = pp.y;
+    canvas.setPointerCapture?.(e.pointerId);
+
+    // Start charging immediately on press (even during fire cooldown!)
+    if (!state.charging && !state.fireQueued) {
+      startCharge('pointer');
+    }
+    pointer.draggingPlayer = true;
+  }
+});
+
+canvas.addEventListener('pointermove', e => {
+  if (!pointer.active || e.pointerId !== pointer.id) return;
+  const pp = toPixelCoords(e.clientX, e.clientY);
+  pointer.x = pp.x;
+  pointer.y = pp.y;
+});
+
+function releasePointer(e) {
+  if (!pointer.active || (e.pointerId != null && e.pointerId !== pointer.id)) return;
+  pointer.active = false;
+  pointer.draggingPlayer = false;
+  if (scene === 'play' && state.charging && state.chargeSource === 'pointer') {
+    fireSpit();
+  }
+}
+canvas.addEventListener('pointerup', releasePointer);
+canvas.addEventListener('pointercancel', releasePointer);
+
+// ---- Audio: Web Audio Synthesized SFX ---------------------------------------------------
+let audio = null, muted = false;
+let chargeOsc = null, chargeGain = null, chargeLfo = null;
+
+function startAudio() {
+  if (!audio) {
+    const AudioCtx = window.GAME_AUDIO || window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ac = typeof AudioCtx === 'function' ? new AudioCtx() : AudioCtx;
+    const out = ac.createGain();
+    out.gain.value = muted ? 0 : tune.volume;
+    out.connect(ac.destination);
+    audio = { ac, out };
+  }
+  if (audio.ac.state === 'suspended') audio.ac.resume().catch(() => {});
+}
+function setMuted(m) {
+  muted = m;
+  if (audio) audio.out.gain.value = m ? 0 : tune.volume;
+  if (m) stopChargeSound();
+}
+addEventListener('tune', () => setMuted(muted));
+
+function tone(freq, dur, type = 'square', vol = 0.2, slideTo = null, delay = 0) {
+  if (!audio || muted) return;
+  const t = audio.ac.currentTime + delay;
+  const o = audio.ac.createOscillator();
+  const g = audio.ac.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(Math.max(40, freq), t);
+  if (slideTo !== null) {
+    o.frequency.exponentialRampToValueAtTime(Math.max(40, slideTo), t + dur);
+  }
+  g.gain.setValueAtTime(Math.max(0.001, vol), t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(audio.out);
+  o.start(t);
+  o.stop(t + dur + 0.02);
+}
+
+function noiseBurst(dur, filterFreq, q, vol = 0.2, filterType = 'bandpass', delay = 0) {
+  if (!audio || muted) return;
+  const t = audio.ac.currentTime + delay;
+  const len = Math.max(1, Math.floor(audio.ac.sampleRate * dur));
+  const buf = audio.ac.createBuffer(1, len, audio.ac.sampleRate);
+  const data = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) data[i] = ((i * 2654435761) % 1000) / 500 - 1;
+  const src = audio.ac.createBufferSource();
+  src.buffer = buf;
+  const filt = audio.ac.createBiquadFilter();
+  filt.type = filterType;
+  filt.frequency.setValueAtTime(filterFreq, t);
+  filt.Q.value = q;
+  const g = audio.ac.createGain();
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  src.connect(filt).connect(g).connect(audio.out);
+  src.start(t);
+  src.stop(t + dur + 0.02);
+}
+
+function updateChargeSound(charge, mega) {
+  if (!audio || muted || scene !== 'play') { stopChargeSound(); return; }
+  const maxVol = sensor.micAvail ? 0.04 : 0.11;
+  if (!chargeOsc) {
+    const o = audio.ac.createOscillator();
+    const g = audio.ac.createGain();
+    const lfo = audio.ac.createOscillator();
+    const lfoG = audio.ac.createGain();
+    o.type = mega ? 'sawtooth' : 'triangle';
+    lfo.frequency.value = mega ? 20 : 14;
+    lfoG.gain.value = mega ? 16 : 9;
+    lfo.connect(lfoG).connect(o.frequency);
+    o.connect(g).connect(audio.out);
+    g.gain.value = 0.001;
+    o.start(); lfo.start();
+    chargeOsc = o; chargeGain = g; chargeLfo = lfo;
+  }
+  const t = audio.ac.currentTime;
+  const baseF = mega ? 130 + charge * 260 : 170 + charge * 310;
+  chargeOsc.frequency.setTargetAtTime(baseF, t, 0.03);
+  chargeGain.gain.setTargetAtTime(maxVol * (0.4 + 0.6 * charge), t, 0.03);
+}
+function stopChargeSound() {
+  if (chargeOsc) {
+    try { chargeOsc.stop(); chargeLfo.stop(); } catch {}
+    chargeOsc = null; chargeGain = null; chargeLfo = null;
+  }
+}
+
+function sfxFire(mega) {
+  stopChargeSound();
+  if (mega) {
+    noiseBurst(0.22, 580, 2.2, 0.34, 'bandpass');
+    tone(220, 0.18, 'sawtooth', 0.22, 95);
+    tone(480, 0.12, 'square', 0.14, 150, 0.03);
+  } else {
+    noiseBurst(0.11, 1450, 2.8, 0.28, 'bandpass');
+    tone(420, 0.09, 'triangle', 0.2, 160);
+  }
+}
+function sfxHit(mega, pts) {
+  noiseBurst(mega ? 0.22 : 0.13, mega ? 650 : 980, 1.4, mega ? 0.36 : 0.26, 'lowpass');
+  tone(mega ? 180 : 250, mega ? 0.18 : 0.11, 'sine', 0.24, 65);
+  tone(460 + Math.min(pts, 10) * 35, 0.08, 'square', 0.13, 660 + pts * 40, 0.04);
+}
+function sfxMiss() {
+  noiseBurst(0.06, 720, 1.5, 0.11, 'lowpass');
+  tone(130, 0.05, 'triangle', 0.07, 70);
+}
+function sfxHorn() {
+  tone(392, 0.22, 'sawtooth', 0.14);
+  tone(494, 0.22, 'sawtooth', 0.14);
+  tone(392, 0.18, 'sawtooth', 0.12, null, 0.26);
+  tone(494, 0.18, 'sawtooth', 0.12, null, 0.26);
+}
+function sfxPaperCrash() {
+  tone(780, 0.28, 'triangle', 0.13, 210);
+  noiseBurst(0.12, 2200, 1.2, 0.12, 'highpass', 0.24);
+}
+function sfxPigeon() {
+  noiseBurst(0.08, 1200, 1.0, 0.08, 'bandpass');
+  noiseBurst(0.07, 1300, 1.0, 0.07, 'bandpass', 0.09);
+  tone(540, 0.09, 'sine', 0.06, 680);
+}
+function sfxMegaReady() {
+  tone(330, 0.09, 'square', 0.18, null, 0);
+  tone(440, 0.09, 'square', 0.18, null, 0.09);
+  tone(660, 0.2, 'square', 0.22, 740, 0.18);
+}
+function sfxEnd(isNewBest) {
+  stopChargeSound();
+  if (isNewBest) {
+    const notes = [523, 659, 784, 1046, 784, 1046];
+    notes.forEach((n, i) => tone(n, i === 5 ? 0.38 : 0.12, 'square', 0.18, null, i * 0.11));
+  } else {
+    [440, 392, 349, 294].forEach((n, i) => tone(n, i === 3 ? 0.35 : 0.12, 'triangle', 0.18, null, i * 0.13));
+  }
+}
+
+// ---- Target Definitions (Inverted POV Street Coordinates) -------------------------------
+const TARGET_TYPES = {
+  principal: {
+    id: 'principal', label: '校長路人', points: 1, weight: 38,
+    w: 11, h: 11, hitRx: 8, hitRy: 8,
+    laneMin: 170, laneMax: 186
+  },
+  cyclist: {
+    id: 'cyclist', label: '腳踏車', points: 2, weight: 25,
+    w: 18, h: 12, hitRx: 11, hitRy: 8,
+    laneMin: 138, laneMax: 154
+  },
+  squirrel: {
+    id: 'squirrel', label: '松鼠', points: 5, weight: 16,
+    w: 11, h: 9, hitRx: 7, hitRy: 7,
+    laneMin: 168, laneMax: 188
+  },
+  plane: {
+    id: 'plane', label: '紙飛機', points: 7, weight: 12,
+    w: 14, h: 10, hitRx: 9, hitRy: 8,
+    laneMin: 82, laneMax: 160
+  },
+  car: {
+    id: 'car', label: '汽車', points: 10, weight: 9,
+    w: 28, h: 13, hitRx: 15, hitRy: 9,
+    laneMin: 78, laneMax: 134
+  }
+};
+
+function getTargetSpeed(typeId) {
+  const m = {
+    principal: tune.speed_principal,
+    cyclist: tune.speed_cyclist,
+    squirrel: tune.speed_squirrel,
+    plane: tune.speed_plane,
+    car: tune.speed_car
+  };
+  return m[typeId] || 24;
+}
+
+// ---- State & Helpers --------------------------------------------------------------------
+let scene = 'title', state = null;
+const BEST_REF = { value: loadBest() };
+
+function makePigeons() {
+  return [
+    { homeX: 34, homeY: 256, x: 34, y: 256, z: 0, vx: 0, vy: 0, vz: 0, state: 'perched', phase: 0.4, returnTimer: 0 },
+    { homeX: 132, homeY: 256, x: 132, y: 256, z: 0, vx: 0, vy: 0, vz: 0, state: 'perched', phase: 1.9, returnTimer: 0 },
+    { homeX: 14, homeY: 273, x: 14, y: 273, z: 0, vx: 0, vy: 0, vz: 0, state: 'perched', phase: 3.1, returnTimer: 0 }
+  ];
+}
+
+function reset() {
+  seed = Number(params.get('seed')) || CONFIG.seed;
+  stopChargeSound();
+  state = {
+    t: 0,
+    timeLeft: tune.round_duration,
+    score: 0,
+    best: BEST_REF.value,
+    isNewBest: false,
+    shots: 0,
+    hits: 0,
+    farthestMeters: 0,
+    megaCharge: 0,
+    megaReady: false,
+    gained: '',
+    // Player (bottom half-body POV along parapet)
+    px: 84,
+    pvx: 0,
+    facing: 1,
+    animState: 'idle', // idle | move | charge | spit | smug
+    animTimer: 0,
+    nosePickTimer: 1.8,
+    nosePicking: false,
+    // Charge / Spit + Rate-limit (1 spit/sec, immediate next charge allowed!)
+    charging: false,
+    chargeSource: null, // 'key' | 'pointer' | 'mic'
+    charge: 0,
+    lastFireTime: -999,
+    fireQueued: false,
+    queuedCharge: 0,
+    bubbleText: '',
+    bubbleTimer: 0,
+    // Entities
+    targets: [],
+    spits: [],
+    splats: [],
+    particles: [],
+    popups: [],
+    pigeons: makePigeons(),
+    spawnTimer: 0.65,
+    firstWaveCount: 0,
+    screenShake: 0,
+    megaFlash: 0
+  };
+  // Pre-seed two starter targets so the street feels alive from frame 1
+  spawnTarget('principal', 44, 1);
+  spawnTarget('cyclist', 130, -1);
+}
+
+function startCharge(source) {
+  // Never blocked by lastFireTime! Player can charge immediately after spitting.
+  if (state.charging || state.fireQueued) return;
+  state.charging = true;
+  state.chargeSource = source;
+  state.charge = 0;
+  state.animState = 'charge';
+  state.bubbleText = '卡~~~';
+  state.bubbleTimer = 0.3;
+  sensor.micPeak = 0;
+  sensor.micSilentMs = 0;
+}
+
+function chargeToLandY(c) {
+  // POV: charge 0 lands on near sidewalk (186), charge 1 lands on far side of road (68)
+  return Math.round(LAND_NEAR - Math.max(0, Math.min(1, c)) * (LAND_NEAR - LAND_FAR));
+}
+
+function landYToMeters(y) {
+  return 12.0 + Math.max(0, (LAND_NEAR - y) / (LAND_NEAR - LAND_FAR)) * 22.0;
+}
+
+function startlePigeons(px, radius) {
+  for (const p of state.pigeons) {
+    if (p.state === 'perched' && Math.abs(p.x - px) < radius) {
+      p.state = 'flying';
+      const dir = p.x >= px ? 1 : -1;
+      p.vx = dir * (40 + rng() * 28);
+      p.vy = -48 - rng() * 28;
+      p.vz = 12;
+      p.returnTimer = 5.5 + rng() * 3.0;
+      sfxPigeon();
+      for (let i = 0; i < 4; i++) {
+        state.particles.push({
+          x: p.x, y: p.y - 2,
+          vx: (rng() - 0.5) * 26,
+          vy: -14 - rng() * 16,
+          life: 0.7 + rng() * 0.4,
+          maxLife: 1.1,
+          c: i % 2 === 0 ? '#eef2f5' : '#9aa5b5',
+          size: 1
+        });
+      }
+    }
+  }
+}
+
+function launchSpit(c) {
+  state.lastFireTime = state.t;
+  const mega = state.megaReady;
+  if (mega) {
+    state.megaReady = false;
+    state.megaCharge = 0;
+  }
+
+  const targetY = chargeToLandY(c);
+  const flightTime = tune.min_flight_time + c * (tune.max_flight_time - tune.min_flight_time);
+  const radius = tune.spit_radius * ACTIVE_CHAR.spitRadiusMult * (mega ? tune.mega_radius_mult : 1);
+
+  state.shots++;
+  state.animState = 'spit';
+  state.animTimer = 0.28;
+  state.bubbleText = mega ? '綠配！' : '配！';
+  state.bubbleTimer = 0.45;
+  state.spits.push({
+    x: Math.round(state.px),
+    startY: 262,
+    y: 262,
+    targetY,
+    t: 0,
+    dur: flightTime,
+    radius,
+    mega,
+    chargeUsed: c,
+    resolved: false
+  });
+  state.screenShake = Math.max(state.screenShake, mega ? 3.5 : 1.4);
+  startlePigeons(state.px, 34);
+  sfxFire(mega);
+  events.push({ type: 'fire', mega, targetY, x: Math.round(state.px), t: state.t });
+}
+
+function fireSpit() {
+  if (!state.charging) return;
+  const c = state.charge;
+  state.charging = false;
+  state.chargeSource = null;
+  state.charge = 0;
+  sensor.micActiveCharge = false;
+  stopChargeSound();
+
+  // Enforce fire-rate limit (default 1 spit/sec) without blocking charging!
+  if (state.t - state.lastFireTime >= tune.min_fire_interval) {
+    launchSpit(c);
+  } else {
+    state.fireQueued = true;
+    state.queuedCharge = c;
+    state.animState = 'charge';
+    state.bubbleText = '蓄力待發';
+    state.bubbleTimer = 0.35;
+  }
+}
+
+function pickSpawnType() {
+  const progress = 1 - state.timeLeft / Math.max(1, tune.round_duration);
+  if (state.firstWaveCount < 3) {
+    state.firstWaveCount++;
+    return state.firstWaveCount % 2 === 0 ? 'cyclist' : 'principal';
+  }
+  const weights = [
+    ['principal', 34 - progress * 8],
+    ['cyclist', 24],
+    ['squirrel', 14 + progress * 5],
+    ['plane', 12 + progress * 4],
+    ['car', 8 + progress * 9]
+  ];
+  let total = 0;
+  for (const [, w] of weights) total += w;
+  let r = rng() * total;
+  for (const [id, w] of weights) {
+    r -= w;
+    if (r <= 0) return id;
+  }
+  return 'principal';
+}
+
+function spawnTarget(forceType = null, forceX = null, forceDir = null) {
+  if (state.targets.length >= 10) return;
+  const typeId = forceType || pickSpawnType();
+  const def = TARGET_TYPES[typeId];
+  const progress = 1 - state.timeLeft / Math.max(1, tune.round_duration);
+  const speedMult = 1 + progress * (tune.speed_ramp_end - 1);
+  const baseSpeed = getTargetSpeed(typeId) * speedMult * (0.9 + rng() * 0.2);
+
+  let dir = forceDir || (rng() < 0.5 ? 1 : -1);
+  let y = def.laneMin + rng() * (def.laneMax - def.laneMin);
+  if (typeId === 'car') {
+    // Upper lane (farther) goes left, lower lane (nearer) goes right
+    if (dir === -1) y = 78 + rng() * 10;
+    else y = 122 + rng() * 12;
+  }
+  const x = forceX !== null ? forceX : (dir === 1 ? -24 : PW + 10);
+
+  state.targets.push({
+    type: typeId,
+    x, y,
+    baseY: y,
+    vx: dir * baseSpeed,
+    baseSpeed,
+    dir,
+    hit: false,
+    hitMega: false,
+    hitTimer: 0,
+    phase: rng() * Math.PI * 2,
+    aiTimer: 1.1 + rng() * 1.4,
+    aiPaused: false,
+    fallZ: typeId === 'plane' ? 14 : 0,
+    fallVz: 0,
+    colorVar: Math.floor(rng() * 3),
+    hornWave: 0
+  });
+}
+
+function resolveSpitImpact(sp) {
+  const mega = sp.mega;
+  let hitAny = false;
+  let bestTarget = null;
+  let bestDist = Infinity;
+
+  for (const tg of state.targets) {
+    if (tg.hit) continue;
+    const def = TARGET_TYPES[tg.type];
+    const targetVisualY = tg.type === 'plane' ? tg.y - tg.fallZ : tg.y;
+    const dx = Math.abs(sp.x - tg.x);
+    const dy = Math.abs(sp.targetY - targetVisualY);
+    if (dx <= sp.radius + def.hitRx && dy <= sp.radius + def.hitRy) {
+      const d = dx * dx + dy * dy;
+      if (d < bestDist) {
+        bestDist = d;
+        bestTarget = tg;
+      }
+    }
+  }
+
+  const hitList = [];
+  if (mega) {
+    for (const tg of state.targets) {
+      if (tg.hit) continue;
+      const def = TARGET_TYPES[tg.type];
+      const targetVisualY = tg.type === 'plane' ? tg.y - tg.fallZ : tg.y;
+      const dx = Math.abs(sp.x - tg.x);
+      const dy = Math.abs(sp.targetY - targetVisualY);
+      if (dx <= sp.radius + def.hitRx && dy <= sp.radius + def.hitRy) hitList.push(tg);
+    }
+  } else if (bestTarget) {
+    hitList.push(bestTarget);
+  }
+
+  if (hitList.length > 0) {
+    hitAny = true;
+    state.hits++;
+    const distM = landYToMeters(sp.targetY);
+    if (distM > state.farthestMeters) state.farthestMeters = distM;
+
+    let gainedPts = 0;
+    for (const tg of hitList) {
+      const def = TARGET_TYPES[tg.type];
+      const pts = def.points * (mega ? 2 : 1);
+      gainedPts += pts;
+      tg.hit = true;
+      tg.hitMega = mega;
+      tg.hitTimer = 0;
+      if (tg.type === 'principal') {
+        tg.vx = tg.dir * 64;
+      } else if (tg.type === 'cyclist') {
+        tg.vx = tg.dir * 76;
+      } else if (tg.type === 'squirrel') {
+        tg.aiPaused = false;
+        tg.vx = (tg.x < sp.x ? -1 : 1) * 72;
+      } else if (tg.type === 'plane') {
+        tg.fallVz = -10;
+        sfxPaperCrash();
+      } else if (tg.type === 'car') {
+        tg.vx = tg.dir * 108;
+        tg.hornWave = 0.7;
+        sfxHorn();
+      }
+
+      state.popups.push({
+        x: Math.max(22, Math.min(PW - 34, tg.x)),
+        y: Math.max(36, (tg.type === 'plane' ? tg.y - tg.fallZ : tg.y) - 10),
+        text: mega ? `+${pts}!` : `+${pts}`,
+        c: mega ? '#8cff54' : '#ffffff',
+        life: 1.15,
+        maxLife: 1.15,
+        big: mega || def.points >= 7
+      });
+
+      if (!mega && !state.megaReady) {
+        state.megaCharge = Math.min(tune.mega_hits_needed, state.megaCharge + 1);
+        if (state.megaCharge >= tune.mega_hits_needed) {
+          state.megaReady = true;
+          state.megaFlash = 1.6;
+          sfxMegaReady();
+          showToast('綠色濃痰就緒！下一發雙倍分！', 3.0);
+        }
+      }
+    }
+
+    state.score += gainedPts;
+    state.animState = 'smug';
+    state.animTimer = 0.72;
+    state.bubbleText = mega ? '雙倍爽！' : '中啦！';
+    state.bubbleTimer = 0.65;
+    state.screenShake = Math.max(state.screenShake, mega ? 5 : 2.5);
+    sfxHit(mega, gainedPts);
+    events.push({ type: 'hit', mega, gainedPts, score: state.score });
+
+    state.splats.push({
+      x: sp.x, y: sp.targetY,
+      r: mega ? 14 : 6,
+      mega,
+      life: tune.splat_fade,
+      maxLife: tune.splat_fade,
+      seed: Math.floor(rng() * 999)
+    });
+    spawnSplatParticles(sp.x, sp.targetY, mega ? 18 : 10, mega);
+  } else {
+    state.splats.push({
+      x: sp.x, y: sp.targetY,
+      r: mega ? 12 : 5,
+      mega,
+      life: tune.splat_fade,
+      maxLife: tune.splat_fade,
+      seed: Math.floor(rng() * 999)
+    });
+    spawnSplatParticles(sp.x, sp.targetY, mega ? 10 : 5, mega);
+    sfxMiss();
+  }
+  return hitAny;
+}
+
+function spawnSplatParticles(x, y, count, mega) {
+  for (let i = 0; i < count; i++) {
+    const ang = (i / count) * Math.PI * 2 + (rng() - 0.5) * 0.5;
+    const spd = (mega ? 24 : 14) + rng() * (mega ? 38 : 22);
+    state.particles.push({
+      x, y,
+      vx: Math.cos(ang) * spd,
+      vy: Math.sin(ang) * spd - 12,
+      gravity: 90,
+      life: 0.35 + rng() * 0.25,
+      maxLife: 0.6,
+      c: mega ? (i % 3 === 0 ? '#bfff7a' : '#4ce632') : (i % 2 === 0 ? '#ffffff' : '#d9e2ec'),
+      size: mega && i % 2 === 0 ? 2 : 1
+    });
+  }
+}
+
+// ---- Pixel Art Renderers (Bottom-Foreground Half-Body POV!) -----------------------------
+function drawSceneBackground(t) {
+  // 1. Top strip / distant opposite city skyline (y = 0..44) — FAR horizon
+  pRect(0, 0, PW, FAR_WALK_TOP, '#2d3752');
+  // Faint twilight sky band behind far rooftops
+  pRect(0, SKY_TOP, PW, 12, '#435275');
+  pRect(0, SKY_TOP + 10, PW, 12, '#323e5c');
+  const bldgs = [
+    [0, 26, 22], [22, 30, 18], [40, 24, 26], [66, 29, 20],
+    [86, 25, 24], [110, 31, 22], [132, 24, 26], [158, 28, 22]
+  ];
+  for (const [bx, by, bw] of bldgs) {
+    pRect(bx, by, bw, FAR_WALK_TOP - by, '#1d2436');
+    pRect(bx, by, bw, 1, '#586991');
+    for (let wx = bx + 4; wx < bx + bw - 3; wx += 5) {
+      for (let wy = by + 4; wy < FAR_WALK_TOP - 2; wy += 5) {
+        if ((wx * 3 + wy * 7) % 4 === 0) pRect(wx, wy, 2, 2, '#f0cc6c');
+        else if ((wx + wy) % 3 === 0) pRect(wx, wy, 2, 2, '#394666');
+      }
+    }
+  }
+
+  // 2. Far Sidewalk (y = 44..66) — small scale far from player!
+  pRect(0, FAR_WALK_TOP, PW, 20, '#8d939e');
+  pRect(0, ROAD_TOP - 2, PW, 2, '#c8ced6');
+  for (let sx = 8; sx < PW; sx += 18) pRect(sx, FAR_WALK_TOP, 1, 20, '#727882');
+  drawTinyTree(36, 56, 0.85);
+  drawTinyTree(136, 56, 0.85);
+  drawTinyLamp(62, 57, true);
+  drawTinyLamp(116, 57, true);
+
+  // 3. Two-way Asphalt Road (y = 66..162)
+  pRect(0, ROAD_TOP, PW, ROAD_BOT - ROAD_TOP, '#393e4a');
+  // Subtle asphalt grain
+  for (let gx = 4; gx < PW; gx += 13) {
+    const gy = ROAD_TOP + 8 + ((gx * 7) % 80);
+    pRect(gx, gy, 1, 1, '#464d5c');
+    pRect((gx + 5) % PW, ROAD_TOP + 4 + ((gx * 11) % 86), 1, 1, '#2c303b');
+  }
+  // Dashed yellow center divider
+  for (let dx = 2; dx < PW; dx += 18) {
+    pRect(dx, ROAD_MID - 1, 10, 2, '#e6b83a');
+  }
+  // Crisp white Zebra Crosswalk
+  for (let zy = ROAD_TOP + 4; zy < ROAD_BOT - 3; zy += 10) {
+    pRect(74, zy, 20, 6, '#d8dde6');
+    pRect(74, zy + 5, 20, 1, '#a9b1bf');
+  }
+  // Stop lines
+  pRect(68, ROAD_TOP + 2, 2, ROAD_MID - ROAD_TOP - 4, '#cfd5de');
+  pRect(98, ROAD_MID + 2, 2, ROAD_BOT - ROAD_MID - 4, '#cfd5de');
+
+  // 4. Near Sidewalk (school front, y = 162..196)
+  pRect(0, ROAD_BOT, PW, 2, '#5c616d');
+  pRect(0, ROAD_BOT + 2, PW, 2, '#d5d9df');
+  pRect(0, ROAD_BOT + 4, PW, 30, '#a4aab3');
+  for (let sy = ROAD_BOT + 10; sy < WALL_TOP; sy += 9) pRect(0, sy, PW, 1, '#878d96');
+  for (let sx = 0; sx < PW; sx += 16) pRect(sx, ROAD_BOT + 4, 1, 30, '#878d96');
+  // Building Cast Shadow spilling UPWARD onto near sidewalk (strong height cue!)
+  pPoly([[0, WALL_TOP - 18], [PW, WALL_TOP - 18], [PW, WALL_TOP], [0, WALL_TOP]], 'rgba(18,22,38,0.40)');
+  // Tiny school front props (emphasize massive vertical drop from rooftop)
+  drawTinyLamp(20, 180, false);
+  drawTinyLamp(144, 180, false);
+  pRect(54, 181, 3, 5, '#141720');
+  pRect(55, 182, 1, 3, '#d9483b');
+  drawTinyTree(112, 174, 1);
+  // Iron school fence along building base (1F)
+  const insetTop = 14;
+  pRect(insetTop, WALL_TOP - 2, PW - insetTop * 2, 3, '#2d3340');
+  for (let fx = insetTop + 4; fx < PW - insetTop; fx += 8) {
+    pRect(fx, WALL_TOP - 5, 1, 6, '#1a1e28');
+  }
+
+  // 5. 4-STORY FORESHORTENED SCHOOL FACADE (y = 196..256) — POV CLIFF DROP!
+  // Narrower at the top (1F far down) -> flaring WIDE at the bottom (4F right under our ledge!)
+  pRect(0, WALL_TOP, PW, WALL_BOT - WALL_TOP, '#1c202b'); // side chasm walls
+  pPoly([[insetTop, WALL_TOP], [PW - insetTop, WALL_TOP], [PW, WALL_BOT], [0, WALL_BOT]], '#c9a982');
+  // Vertical depth bands: darker far 1F -> sunlit near 4F under parapet
+  pPoly([[insetTop, WALL_TOP], [PW - insetTop, WALL_TOP], [PW - 11, WALL_TOP + 12], [11, WALL_TOP + 12]], '#8f7052');
+  pPoly([[11, WALL_TOP + 12], [PW - 11, WALL_TOP + 12], [PW - 7, WALL_TOP + 26], [7, WALL_TOP + 26]], '#ae8b66');
+  pPoly([[7, WALL_TOP + 26], [PW - 7, WALL_TOP + 26], [PW - 3, WALL_TOP + 42], [3, WALL_TOP + 42]], '#c7a47c');
+  pPoly([[3, WALL_TOP + 42], [PW - 3, WALL_TOP + 42], [PW, WALL_BOT], [0, WALL_BOT]], '#d6b995');
+
+  // 4 Floor cornices growing taller toward the bottom (true downward POV foreshortening!)
+  const floors = [
+    { y: 196, h: 12, cols: 6, winH: 6 },  // 1F ground floor (farthest)
+    { y: 208, h: 14, cols: 6, winH: 7 },  // 2F
+    { y: 222, h: 16, cols: 6, winH: 8 },  // 3F
+    { y: 238, h: 18, cols: 6, winH: 10 }  // 4F closest under rooftop ledge!
+  ];
+  floors.forEach((fl, fi) => {
+    const tTop = (fl.y - WALL_TOP) / (WALL_BOT - WALL_TOP); // 0 at top -> 1 at bottom
+    const lx = (1 - tTop) * insetTop;
+    const rx = PW - lx;
+    // Floor cornice ledge
+    pRect(lx, fl.y, rx - lx, 2, fi === 3 ? '#e6d8be' : '#e0cfb3');
+    pRect(lx, fl.y + 2, rx - lx, 1, '#5e4938');
+
+    // Classroom windows spreading wider toward viewer at bottom
+    const usableW = (rx - lx) - 18;
+    const span = usableW / fl.cols;
+    for (let c = 0; c < fl.cols; c++) {
+      const wx = Math.round(lx + 9 + c * span + span * 0.14);
+      const ww = Math.max(8, Math.round(span * 0.72));
+      const wy = fl.y + 4;
+      const wh = fl.winH;
+      pRect(wx - 1, wy - 1, ww + 2, wh + 2, '#4a3b32');
+      pRect(wx, wy, ww, wh, '#22384f');
+      pLine(wx + 1, wy + wh - 2, wx + Math.min(ww - 2, 4), wy + 1, '#5882a8');
+      pRect(wx + Math.floor(ww / 2), wy, 1, wh, '#705d4a');
+      pRect(wx - 1, wy + wh, ww + 2, 1, '#e6d8be');
+    }
+
+    // Converging exterior drainpipes
+    const nextT = (fl.y + fl.h - WALL_TOP) / (WALL_BOT - WALL_TOP);
+    const nLx = (1 - nextT) * insetTop;
+    const nRx = PW - nLx;
+    pLine(lx + 4, fl.y, nLx + 4, fl.y + fl.h, '#4a5263');
+    pLine(lx + 5, fl.y, nLx + 5, fl.y + fl.h, '#7a8599');
+    pLine(rx - 6, fl.y, nRx - 6, fl.y + fl.h, '#4a5263');
+    pLine(rx - 5, fl.y, nRx - 5, fl.y + fl.h, '#7a8599');
+  });
+
+  // School crest & analog clock on 3F center wall
+  pRect(81, 226, 18, 8, '#141720');
+  pRect(82, 227, 16, 6, '#e8dcc0');
+  pEllipse(90, 230, 2, 2, '#d9483b');
+  pRect(90, 229, 1, 2, '#141720');
+
+  // Deep overhang shadow immediately below the rooftop parapet lip
+  pPoly([[1, WALL_BOT - 7], [PW - 1, WALL_BOT - 7], [PW, WALL_BOT], [0, WALL_BOT]], 'rgba(18,22,36,0.52)');
+  // Hard chasm edge lines
+  pLine(insetTop, WALL_TOP, 0, WALL_BOT, '#141720');
+  pLine(PW - insetTop - 1, WALL_TOP, PW - 1, WALL_BOT, '#141720');
+
+  // 6. Foreground Concrete Parapet Ledge (y = 256..270) — cliff lip right in front of player!
+  pRect(0, PARAPET_Y, PW, 1, '#141720');
+  pRect(0, PARAPET_Y + 1, PW, 4, '#707785'); // outer drop face
+  pRect(0, PARAPET_Y + 5, PW, 2, '#a7aeb9'); // bevel
+  pRect(0, PARAPET_Y + 7, PW, 6, '#dde1e8'); // bright sunlit top coping!
+  pRect(0, PARAPET_Y + 13, PW, 1, '#141720');
+  for (let rx = 18; rx < PW; rx += 32) {
+    pRect(rx, PARAPET_Y + 1, 1, 12, '#5a606e');
+  }
+
+  // 7. Foreground Rooftop Deck (y = 270..320) — LARGE close-up scale!
+  pRect(0, ROOF_DECK_Y, PW, PH - ROOF_DECK_Y, '#b2b6bd');
+  for (let row = 0; row < 3; row++) pRect(0, ROOF_DECK_Y + 14 + row * 18, PW, 1, '#9297a1');
+  for (let i = 0; i < 6; i++) pLine(10 + i * 32, ROOF_DECK_Y, 4 + i * 34, PH, '#9297a1');
+  // Bottom-left rooftop water tank corner & pipe peeking into foreground
+  pRect(-4, 274, 26, 48, '#141720');
+  pRect(-3, 275, 24, 46, '#9cb0c2');
+  pRect(-1, 275, 6, 46, '#cedce8');
+  pRect(16, 275, 5, 46, '#6d8296');
+  pRect(-3, 291, 24, 1, '#586c80');
+  pRect(-3, 307, 24, 1, '#586c80');
+  pRect(21, 286, 10, 4, '#141720');
+  pRect(21, 287, 9, 2, '#7c8d9e');
+  // Bottom-right AC outdoor unit corner with spinning pixel fan!
+  pRect(154, 276, 30, 46, '#141720');
+  pRect(155, 277, 28, 44, '#d8d5c9');
+  pRect(155, 277, 28, 3, '#eeeadd');
+  pEllipse(169, 297, 8, 8, '#222633');
+  const fAng = t * 11;
+  for (let b = 0; b < 3; b++) {
+    const a = fAng + b * (Math.PI * 2 / 3);
+    pLine(169, 297, 169 + Math.cos(a) * 6, 297 + Math.sin(a) * 6, '#7c8699');
+  }
+  pRect(168, 296, 2, 2, '#b8c0cf');
+  pRect(150, 288, 5, 3, '#b56c3a');
+}
+
+function drawTinyLamp(x, y, far) {
+  pRect(x, y - 9, 2, 10, '#1a1e28');
+  pRect(x - 1, y - 10, 5, 2, '#3a4254');
+  pRect(x + 2, y - 8, 2, 2, '#ffea8a');
+  if (!far) pEllipse(x + 3, y + 2, 4, 2, 'rgba(255,234,138,0.16)');
+}
+
+function drawTinyTree(x, y, sc) {
+  const s = sc;
+  pEllipse(x + 3 * s, y + 5 * s, 7 * s, 3 * s, 'rgba(18,22,36,0.28)');
+  pRect(x - 1, y, 3, 6 * s, '#4a3525');
+  pEllipse(x, y - 3 * s, 6 * s, 5 * s, '#16241b');
+  pEllipse(x, y - 4 * s, 5 * s, 4 * s, '#356b43');
+  pEllipse(x - 2 * s, y - 5 * s, 3 * s, 2 * s, '#569c5d');
+}
+
+function drawPigeon(p, t) {
+  const x = Math.round(p.x);
+  const y = Math.round(p.y - p.z);
+  const bob = p.state === 'perched' ? (Math.sin(t * 5 + p.phase) > 0.6 ? 1 : 0) : 0;
+
+  if (p.state === 'perched') {
+    pEllipse(x, y + 2, 4, 1, 'rgba(20,24,36,0.35)');
+    pRect(x - 4, y - 3 + bob, 8, 5, '#141720');
+    pRect(x - 3, y - 2 + bob, 6, 3, '#c8d1db');
+    pRect(x - 2, y - 1 + bob, 4, 2, '#8b97a6');
+    pRect(x + 1, y - 6 + bob, 4, 4, '#141720');
+    pRect(x + 2, y - 5 + bob, 2, 2, '#7b8fa6');
+    pRect(x + 3, y - 5 + bob, 1, 1, '#141720');
+    pRect(x + 5, y - 4 + bob, 2, 1, '#e89d3c');
+    pRect(x - 1, y + 2, 1, 1, '#c95f49');
+    pRect(x + 1, y + 2, 1, 1, '#c95f49');
+  } else {
+    const flap = Math.sin(t * 26 + p.phase) > 0 ? -4 : 3;
+    pRect(x - 3, y - 2, 6, 4, '#141720');
+    pRect(x - 2, y - 1, 4, 2, '#cfd8e3');
+    pPoly([[x - 2, y], [x - 7, y + flap], [x + 1, y - 1]], '#e8eef5', '#141720');
+    pPoly([[x + 2, y], [x + 7, y + flap], [x + 1, y - 1]], '#aeb9c7', '#141720');
+    pRect(x + 3, y - 2, 2, 1, '#e89d3c');
+  }
+}
+
+// Original Obnoxious Student ("阿豪") — LARGE Half-Body Foreground POV cropped at bottom edge!
+function drawStudentPOV(cx, baseY, animState, t, charge, megaReady, facing, nosePick) {
+  const pal = ACTIVE_CHAR.palette;
+  const isMega = megaReady;
+  const isCharging = animState === 'charge';
+  const isSpit = animState === 'spit';
+  const isSmug = animState === 'smug';
+  const isMove = animState === 'move';
+
+  const vibX = isCharging && charge > 0.35 ? (Math.sin(t * 58) > 0 ? 1 : -1) : 0;
+  const bobY = isMove ? Math.abs(Math.sin(t * 14)) * -2 : (isSmug ? Math.sin(t * 20) * -2 : 0);
+  const lungeY = isSpit ? -9 : (isCharging ? 4 : 0);
+  const leanX = isMove ? facing * 3 : 0;
+  const ox = Math.round(cx + vibX + leanX);
+  const oy = Math.round(baseY + bobY + lungeY); // lower torso naturally extends past PH=320 (half-body!)
+
+  const skinBase = isMega ? pal.skinMega : (isCharging && charge > 0.45 ? pal.skinFlush : pal.skin);
+  const skinShade = isMega ? pal.skinMegaShade : (isCharging && charge > 0.45 ? '#b32d2d' : pal.skinShade);
+
+  // Broad close-up school vest shoulders & back cropped cleanly at bottom edge (half-body POV!)
+  const shrug = isCharging ? Math.round(charge * 3) : 0;
+  pRect(ox - 24 - shrug, oy - 34, 48 + shrug * 2, 46, '#141720');
+  pRect(ox - 22 - shrug, oy - 32, 44 + shrug * 2, 44, pal.vest);
+  // Subtle shoulder shade + highlight for chunky 3D volume
+  pRect(ox - 22 - shrug, oy - 32, 44 + shrug * 2, 4, '#4176b0');
+  pRect(ox - 22 - shrug, oy - 22, 6, 34, pal.vestDark);
+  pRect(ox + 16 + shrug, oy - 22, 6, 34, pal.vestDark);
+  // White shirt collar peeking at back of neck + vest V-edge
+  pRect(ox - 10, oy - 34, 20, 6, '#141720');
+  pRect(ox - 9, oy - 33, 18, 4, pal.shirt);
+  pRect(ox - 2, oy - 29, 4, 8, pal.collar); // red school tie tail peeking
+
+  // Chunky hands reaching up to grip the parapet ledge!
+  if (isSmug) {
+    // One hand raised cockily behind head!
+    pRect(ox - 26, oy - 50, 9, 18, '#141720');
+    pRect(ox - 24, oy - 48, 5, 14, pal.shirt);
+    pRect(ox - 25, oy - 53, 7, 5, '#141720');
+    pRect(ox - 24, oy - 52, 5, 3, skinBase);
+    pRect(ox + 18, oy - 40, 8, 8, '#141720');
+    pRect(ox + 19, oy - 39, 6, 6, skinBase);
+  } else if (nosePick && animState === 'idle') {
+    // Left hand resting on parapet; nose-picking arm drawn after head so hand clearly touches nose!
+    pRect(ox - 26, oy - 40, 9, 8, '#141720');
+    pRect(ox - 25, oy - 39, 7, 6, skinBase);
+  } else {
+    // Both hands gripping parapet lip forward
+    const gripY = isSpit ? oy - 46 : oy - 42;
+    pRect(ox - 26, gripY, 10, 9, '#141720');
+    pRect(ox - 25, gripY + 1, 8, 6, skinBase);
+    pRect(ox - 22, gripY + 2, 1, 4, skinShade);
+    pRect(ox - 19, gripY + 2, 1, 4, skinShade);
+    pRect(ox + 16, gripY, 10, 9, '#141720');
+    pRect(ox + 17, gripY + 1, 8, 6, skinBase);
+    pRect(ox + 19, gripY + 2, 1, 4, skinShade);
+    pRect(ox + 22, gripY + 2, 1, 4, skinShade);
+  }
+
+  // Bulging neck / throat pulse when charging ("卡~~~")
+  const throatW = isCharging ? 8 + Math.round(charge * 4) : 7;
+  pRect(ox - throatW - 1, oy - 39, throatW * 2 + 2, 7, '#141720');
+  pRect(ox - throatW, oy - 38, throatW * 2, 5, skinShade);
+  if (isCharging) {
+    pRect(ox - throatW + 2, oy - 37, throatW * 2 - 4, 2, isMega ? '#bfff7a' : '#ff9e9e');
+  }
+
+  // LARGE 3/4 Turned Head (over-the-shoulder POV so player still sees 阿豪's hilarious face!)
+  const hx = ox;
+  const hy = oy - 52;
+  const puff = isCharging ? Math.round(charge * 3) : 0;
+
+  // Back/Side skull shape
+  pRect(hx - 16 - puff, hy - 14, 32 + puff * 2, 27, '#141720');
+  pRect(hx - 14 - puff, hy - 12, 28 + puff * 2, 23, skinBase);
+  pRect(hx - 14 - puff, hy + 6, 28 + puff * 2, 5, skinShade);
+
+  // Side ears
+  pRect(hx - 18 - puff, hy - 3, 4, 8, '#141720');
+  pRect(hx - 17 - puff, hy - 2, 2, 6, skinShade);
+  pRect(hx + 14 + puff, hy - 3, 4, 8, '#141720');
+  pRect(hx + 15 + puff, hy - 2, 2, 6, skinShade);
+
+  // Puffed red/green cheeks during charge or Mega-Loogie
+  if (isCharging || isMega) {
+    pEllipse(hx - 10 - puff, hy + 2, 4, 3, isMega ? '#bfff7a' : '#ff8a8a');
+    pEllipse(hx + 10 + puff, hy + 2, 4, 3, isMega ? '#bfff7a' : '#ff8a8a');
+  }
+
+  // Thick messy hair crown + iconic cowlick tilted forward over the drop!
+  pRect(hx - 16, hy - 19, 32, 11, '#141720');
+  pRect(hx - 14, hy - 17, 28, 8, pal.hair);
+  pRect(hx - 10, hy - 16, 9, 3, pal.hairHi);
+  // Iconic cowlick spike
+  const spikeX = facing >= 0 ? hx + 3 : hx - 9;
+  pRect(spikeX, hy - 25, 6, 8, '#141720');
+  pRect(spikeX + 1, hy - 23, 3, 6, pal.hairHi);
+  // Sideburns
+  pRect(hx - 14, hy - 10, 3, 7, pal.hair);
+  pRect(hx + 11, hy - 10, 3, 7, pal.hair);
+
+  // Chunky pixel nose
+  pRect(hx - 2, hy - 2, 4, 4, skinShade);
+  pRect(hx, hy - 2, 2, 2, '#fff2df');
+
+  // Expressive face (facing viewer / 3/4 upward toward street)
+  if (isSpit) {
+    // Fierce squint + wide shouting mouth firing white/green spit!
+    pRect(hx - 10, hy - 6, 6, 3, '#141720');
+    pRect(hx + 4, hy - 6, 6, 3, '#141720');
+    pRect(hx - 6, hy + 2, 12, 7, '#141720');
+    pRect(hx - 4, hy + 3, 8, 5, isMega ? '#4ce632' : '#d9483b');
+    pRect(hx - 3, hy + 3, 6, 1, '#ffffff');
+  } else if (isSmug) {
+    // Classic > < cocky laughing face!
+    pLine(hx - 10, hy - 8, hx - 5, hy - 5, '#141720');
+    pLine(hx - 10, hy - 2, hx - 5, hy - 5, '#141720');
+    pLine(hx + 10, hy - 8, hx + 5, hy - 5, '#141720');
+    pLine(hx + 10, hy - 2, hx + 5, hy - 5, '#141720');
+    pRect(hx - 8, hy + 2, 16, 6, '#141720');
+    pRect(hx - 6, hy + 3, 12, 4, '#ffffff');
+    pRect(hx - 1, hy + 3, 2, 4, '#141720');
+  } else if (isCharging) {
+    // Bulging intense eyes + scrunched brows + pursed mouth
+    pRect(hx - 10, hy - 8, 6, 6, '#ffffff');
+    pRect(hx + 4, hy - 8, 6, 6, '#ffffff');
+    pRect(hx - 7, hy - 6, 3, 3, '#141720');
+    pRect(hx + 4, hy - 6, 3, 3, '#141720');
+    pLine(hx - 11, hy - 11, hx - 4, hy - 8, '#141720');
+    pLine(hx + 11, hy - 11, hx + 4, hy - 8, '#141720');
+    pRect(hx - 5, hy + 3, 10, 4, '#141720');
+    pRect(hx - 3, hy + 4, 6, 2, isMega ? '#8cff54' : '#f28b8b');
+  } else {
+    // Idle/Move: Obnoxious eye-roll & crooked smirk!
+    const lookX = Math.round(Math.sin(t * 2.1) * 1.5);
+    pRect(hx - 10, hy - 8, 6, 6, '#ffffff');
+    pRect(hx + 4, hy - 8, 6, 6, '#ffffff');
+    const rollY = Math.sin(t * 1.4) > 0.55 ? -8 : -6;
+    pRect(hx - 8 + lookX, hy + rollY, 3, 3, '#141720');
+    pRect(hx + 5 + lookX, hy + rollY, 3, 3, '#141720');
+    pRect(hx - 10, hy - 9, 6, 2, '#141720');
+    pRect(hx + 4, hy - 9, 6, 2, '#141720');
+    pLine(hx - 7, hy + 5, hx + 6, hy + 3, '#141720');
+    pRect(hx + 6, hy + 2, 2, 2, '#141720');
+  }
+
+  // Rising toxic green bubbles when Mega-Loogie is ready!
+  if (isMega) {
+    for (let i = 0; i < 4; i++) {
+      const by = hy - 14 - ((t * 22 + i * 7) % 20);
+      const bx = hx - 12 + i * 8 + Math.sin(t * 6 + i) * 3;
+      pRect(bx, by, 3, 3, '#141720');
+      pRect(bx + 1, by + 1, 1, 1, '#bfff7a');
+    }
+  }
+
+  // Draw obnoxious nose-picking arm IN FRONT of head so finger clearly reaches his nose!
+  if (nosePick && animState === 'idle') {
+    pRect(ox + 12, oy - 50, 7, 18, '#141720');
+    pRect(ox + 13, oy - 49, 5, 16, pal.shirt);
+    pRect(ox + 1, oy - 52, 14, 6, '#141720');
+    pRect(ox + 2, oy - 51, 12, 4, skinBase);
+    pRect(ox - 1, oy - 54, 4, 5, '#141720'); // pointing finger right at nostril!
+    pRect(ox, oy - 53, 2, 4, skinBase);
+  }
+}
+
+function drawTarget(tg, t) {
+  const x = Math.round(tg.x);
+  const y = Math.round(tg.y);
+  const d = tg.dir;
+  const stepA = Math.sin(t * 9 + tg.phase) > 0 ? 1 : 0;
+  const splatColor = tg.hitMega ? '#8cff54' : '#f2f7fc';
+
+  if (tg.type === 'principal') {
+    const jump = tg.hit ? Math.abs(Math.sin(t * 20)) * -4 : 0;
+    const yy = Math.round(y + jump);
+    pEllipse(x, y + 4, 5, 2, 'rgba(18,22,36,0.35)');
+    pRect(x - 3, yy, 2, 4 + (stepA ? 1 : 0), '#141720');
+    pRect(x + 1, yy, 2, 4 + (stepA ? 0 : 1), '#141720');
+    const bcX = d > 0 ? x - 6 : x + 3;
+    pRect(bcX, yy - 3, 4, 4, '#141720');
+    pRect(bcX + 1, yy - 2, 2, 2, '#8c5a32');
+    pRect(x - 4, yy - 6, 8, 7, '#141720');
+    pRect(x - 3, yy - 5, 6, 5, '#3b4252');
+    pRect(x - 1, yy - 5, 2, 3, '#f0ece1');
+    pRect(x, yy - 4, 1, 2, '#d9483b');
+    if (tg.hit) {
+      pRect(x - 6, yy - 10, 2, 5, '#3b4252');
+      pRect(x + 4, yy - 10, 2, 5, '#3b4252');
+    }
+    pRect(x - 4, yy - 12, 8, 6, '#141720');
+    pRect(x - 3, yy - 11, 6, 4, '#f2c19c');
+    pRect(x - 3, yy - 10, 1, 2, '#737985');
+    pRect(x + 2, yy - 10, 1, 2, '#737985');
+    pRect(x - 1, yy - 11, 2, 1, '#fff8e7');
+    pRect(x - 2, yy - 9, 2, 1, '#141720');
+    pRect(x + 1, yy - 9, 2, 1, '#141720');
+    if (tg.hit) pEllipse(x, yy - 11, tg.hitMega ? 4 : 3, 2, splatColor);
+  }
+
+  else if (tg.type === 'cyclist') {
+    const wob = tg.hit ? Math.sin(t * 28) * 2 : 0;
+    const yy = Math.round(y + wob);
+    pEllipse(x, y + 4, 9, 2, 'rgba(18,22,36,0.34)');
+    pEllipse(x - 6, yy + 1, 3, 3, '#141720');
+    pEllipse(x - 6, yy + 1, 2, 2, '#393e4a');
+    pRect(x - 6, yy + 1, 1, 1, '#d5d9df');
+    pEllipse(x + 6, yy + 1, 3, 3, '#141720');
+    pEllipse(x + 6, yy + 1, 2, 2, '#393e4a');
+    pRect(x + 6, yy + 1, 1, 1, '#d5d9df');
+    const frameC = ['#e05a47', '#3f9c73', '#d9a441'][tg.colorVar];
+    pLine(x - 6, yy + 1, x, yy - 3, frameC);
+    pLine(x + 6, yy + 1, x, yy - 3, frameC);
+    pLine(x - 6, yy + 1, x + 1, yy + 1, frameC);
+    pLine(x + d * 4, yy - 5, x + d * 6, yy + 1, '#141720');
+    pRect(x + d * 2, yy - 6, 3, 1, '#141720');
+    pRect(x - 3 - d, yy - 9, 6, 6, '#141720');
+    pRect(x - 2 - d, yy - 8, 4, 4, '#2d72b8');
+    pLine(x, yy - 7, x + d * 4, yy - 5, '#f2c19c');
+    pRect(x - 1 + d * 2, yy - 13, 5, 5, '#141720');
+    pRect(x + d * 2, yy - 12, 3, 2, '#f2d349');
+    pRect(x + d * 2, yy - 10, 3, 1, '#f2c19c');
+    if (tg.hit) pEllipse(x, yy - 11, tg.hitMega ? 4 : 3, 2, splatColor);
+  }
+
+  else if (tg.type === 'squirrel') {
+    const hop = tg.hit ? Math.abs(Math.sin(t * 22)) * -5 : (!tg.aiPaused && stepA ? -1 : 0);
+    const yy = Math.round(y + hop);
+    pEllipse(x, y + 3, 6, 2, 'rgba(18,22,36,0.32)');
+    const tx = x - d * 4;
+    pRect(tx - 3, yy - 8, 6, 9, '#141720');
+    pRect(tx - 2, yy - 7, 4, 7, '#a86432');
+    pRect(tx - 2, yy - 7, 3, 3, '#df9a5e');
+    pRect(tx - 1, yy - 2, 2, 1, '#784420');
+    pRect(x - 3, yy - 3, 7, 5, '#141720');
+    pRect(x - 2, yy - 2, 5, 3, '#bd743a');
+    pRect(x - 1, yy, 3, 1, '#e6b88a');
+    const hx = x + d * 3;
+    pRect(hx - 2, yy - 5, 5, 5, '#141720');
+    pRect(hx - 1, yy - 4, 3, 3, '#d48d55');
+    pRect(hx - d, yy - 6, 2, 2, '#141720');
+    pRect(hx + (d > 0 ? 1 : -1), yy - 4, 1, 1, '#141720');
+    if (tg.hit) pRect(x - 2, yy - 8, tg.hitMega ? 6 : 4, 2, splatColor);
+  }
+
+  else if (tg.type === 'plane') {
+    const px = x;
+    const py = Math.round(y - tg.fallZ);
+    pEllipse(px, Math.round(tg.baseY + 2), 6, 2, 'rgba(18,22,36,0.28)');
+    const tipX = px + d * 7;
+    const tailX = px - d * 6;
+    const pitch = tg.hit ? 5 : 0;
+    pPoly([[tailX, py - 3], [tipX, py + pitch], [tailX + d * 2, py + 2]], '#f4f6fa', '#141720');
+    pLine(tailX, py, tipX, py + pitch, '#98a6ba');
+    pPoly([[tailX + d * 1, py + 1], [tailX + d * 4, py + 4], [px + d * 2, py + 2]], '#cfd8e6', '#141720');
+    if (tg.hit) pRect(px - 2, py - 2, tg.hitMega ? 5 : 4, 3, splatColor);
+  }
+
+  else if (tg.type === 'car') {
+    const bodyColors = ['#cf443b', '#387ab8', '#d9a42e'];
+    const bodyHi = ['#eb6d65', '#6aa9e3', '#f2cc63'];
+    const cMain = bodyColors[tg.colorVar];
+    const cHi = bodyHi[tg.colorVar];
+    pRect(x - 14, y + 3, 29, 4, 'rgba(18,22,36,0.42)');
+    pRect(x - 14, y - 5, 28, 9, '#141720');
+    pRect(x - 13, y - 4, 26, 7, cMain);
+    pRect(x - 13, y - 4, 26, 2, cHi);
+    pRect(x - 8, y - 10, 16, 6, '#141720');
+    pRect(x - 7, y - 9, 14, 5, cMain);
+    pRect(x - 7, y - 9, 14, 1, cHi);
+    pRect(x - 6, y - 8, 5, 3, '#8ec2eb');
+    pRect(x + 1, y - 8, 5, 3, '#8ec2eb');
+    pRect(x - 5, y - 8, 1, 2, '#e3f4ff');
+    pRect(x + 2, y - 8, 1, 2, '#e3f4ff');
+    const hx = d > 0 ? x + 12 : x - 13;
+    const tx = d > 0 ? x - 13 : x + 12;
+    pRect(hx, y - 2, 2, 2, '#fff5a8');
+    pRect(tx, y - 2, 2, 2, '#ff6b6b');
+    const spin = Math.floor(t * 16) % 2;
+    for (const wx of [x - 8, x + 7]) {
+      pRect(wx - 2, y + 2, 5, 4, '#141720');
+      pRect(wx - 1, y + 3, 3, 2, '#3a404f');
+      pRect(wx + (spin ? -1 : 1), y + 3, 1, 1, '#cfd5de');
+    }
+    if (tg.hit) {
+      pEllipse(x, y - 8, tg.hitMega ? 7 : 5, 3, splatColor);
+      if (tg.hornWave > 0) {
+        const hw = Math.round((0.7 - tg.hornWave) * 14);
+        const hox = d > 0 ? x + 16 : x - 16;
+        pLine(hox, y - 5 - hw * 0.4, hox + d * 4, y - 2 - hw * 0.4, '#ffe45e');
+        pLine(hox, y + 1 + hw * 0.3, hox + d * 4, y - 1 + hw * 0.3, '#ffe45e');
+      }
+    }
+  }
+}
+
+// POV Spitball: launches huge from bottom mouth -> arcs upward & shrinks down onto street!
+// Normal spit = pure WHITE; Mega-Loogie (2x score) = GIANT NEON GREEN!
+function drawSpit(sp) {
+  const p = Math.min(1, sp.t / sp.dur);
+  const y = sp.startY + (sp.targetY - sp.startY) * Math.pow(p, 0.85);
+  const arcLift = Math.sin(p * Math.PI) * 16;
+  const drawY = y - arcLift;
+  const scale = sp.mega
+    ? (3.4 - 1.9 * p)
+    : (2.3 - 1.5 * p);
+  const rx = Math.max(2, Math.round(scale * 3.1));
+  const ry = Math.max(2, Math.round(scale * 2.5));
+
+  // Detached ground shadow climbing from facade lip (248) up to targetY
+  const shY = 248 + (sp.targetY - 248) * p;
+  pEllipse(sp.x, Math.max(sp.targetY, shY), Math.max(2, Math.round(rx * 0.78)), Math.max(1, Math.round(ry * 0.42)), 'rgba(18,22,36,0.38)');
+
+  // Subtle vertical drop guide dots
+  if (p < 0.92) {
+    pLine(sp.x, drawY + ry, sp.x, Math.max(drawY + ry, shY), sp.mega ? 'rgba(140,255,84,0.38)' : 'rgba(255,255,255,0.28)');
+  }
+
+  // White normal spitball vs giant neon-green Mega-Loogie
+  pEllipse(sp.x, drawY, rx + 1, ry + 1, '#141720');
+  pEllipse(sp.x, drawY, rx, ry, sp.mega ? '#4ce632' : '#dce4ee');
+  pEllipse(sp.x - 1, drawY - 1, Math.max(1, rx - 2), Math.max(1, ry - 2), sp.mega ? '#bfff7a' : '#ffffff');
+}
+
+function drawSplat(s) {
+  const alpha = Math.max(0.14, Math.min(1, s.life / Math.max(0.5, s.maxLife * 0.45)));
+  pctx.save();
+  pctx.globalAlpha = alpha;
+  const rimC = s.mega ? '#1d2b1c' : '#6a7485';
+  const baseC = s.mega ? '#4ce632' : '#e4ebf2';
+  const hiC = s.mega ? '#bfff7a' : '#ffffff';
+  pEllipse(s.x, s.y, s.r, Math.max(2, Math.round(s.r * 0.6)), rimC);
+  pEllipse(s.x, s.y, Math.max(1, s.r - 1), Math.max(1, Math.round(s.r * 0.5)), baseC);
+  for (let i = 0; i < 4; i++) {
+    const a = ((s.seed + i * 91) % 360) * Math.PI / 180;
+    const dx = Math.cos(a) * (s.r + 2);
+    const dy = Math.sin(a) * (s.r * 0.65 + 1);
+    pRect(s.x + dx, s.y + dy, 2, 1, baseC);
+  }
+  pRect(s.x - 1, s.y - 1, 2, 1, hiC);
+  pctx.restore();
+}
+
+// Throat / Phlegm-Meter Charge Gauge + Fire Cooldown Reservoir Indicator!
+function drawChargeGauge(t) {
+  const gx = 165, gy = 70, gw = 11, gh = 152;
+  const c = state.fireQueued ? state.queuedCharge : (state.charging ? state.charge : 0);
+  const isMega = state.megaReady;
+  const flash = c >= 0.96 && Math.floor(t * 14) % 2 === 0;
+  const cdRatio = Math.max(0, Math.min(1, (state.t - state.lastFireTime) / Math.max(0.1, tune.min_fire_interval)));
+  const cdReady = cdRatio >= 1;
+
+  // Outer tube frame
+  pRect(gx - 2, gy - 6, gw + 4, gh + 14, '#141720');
+  pRect(gx - 1, gy - 5, gw + 2, gh + 12, '#3c4354');
+  // Tube bulb top cap
+  pRect(gx - 3, gy - 11, gw + 6, 6, '#141720');
+  pRect(gx - 2, gy - 10, gw + 4, 4, isMega ? '#6de354' : '#e07a7a');
+  pRect(gx - 1, gy - 9, gw + 2, 1, isMega ? '#bfff7a' : '#ffb8b8');
+  // Glass interior
+  pRect(gx, gy, gw, gh, '#19202e');
+  for (let i = 1; i < 8; i++) {
+    const ty = gy + Math.round((gh / 8) * i);
+    pRect(gx, ty, i === 4 ? 4 : 2, 1, '#6b7896');
+  }
+
+  // Liquid fill: white -> yellow -> orange-red normally; NEON GREEN when Mega-Loogie armed!
+  const shown = (state.charging || state.fireQueued) ? c : (isMega ? 1 : 0.06 + Math.sin(t * 3) * 0.015);
+  const fillH = Math.round(gh * shown);
+  if (fillH > 0) {
+    const fy = gy + gh - fillH;
+    const fillC = isMega
+      ? (flash ? '#e0ff8f' : '#4ce632')
+      : (flash ? '#fff48f' : (c > 0.72 ? '#ff6b4a' : (c > 0.4 ? '#ffe066' : '#edf3fa')));
+    const hiC = isMega ? '#bfff7a' : '#ffffff';
+    pRect(gx + 1, fy, gw - 2, fillH, fillC);
+    pRect(gx + 2, fy, 2, fillH, hiC);
+    const bub = Math.round(Math.sin(t * 14) * 1);
+    pRect(gx + 2, fy - 1 + bub, 2, 2, hiC);
+    pRect(gx + 6, fy - 1 - bub, 2, 2, fillC);
+  }
+
+  // Bottom throat bulb reservoir doubles as fire-rate cooldown gauge!
+  pRect(gx - 3, gy + gh + 1, gw + 6, 8, '#141720');
+  pRect(gx - 2, gy + gh + 2, gw + 4, 6, '#3c4559');
+  const cdW = Math.round((gw + 4) * cdRatio);
+  if (cdW > 0) {
+    pRect(gx - 2, gy + gh + 2, cdW, 6, isMega ? '#4ce632' : (cdReady ? '#eef4fa' : '#ffe066'));
+  }
+  if (cdReady) pRect(gx - 1, gy + gh + 3, 2, 2, '#ffffff');
+
+  // Tiny live mic level bar on left edge of tube when mic is enabled
+  if (sensor.micAvail) {
+    const mx = gx - 5;
+    pRect(mx, gy + gh - 50, 3, 50, '#141720');
+    const norm = Math.min(1, sensor.micRms / 0.18);
+    const mh = Math.round(norm * 48);
+    if (mh > 0) pRect(mx + 1, gy + gh - 1 - mh, 1, mh, sensor.micActiveCharge ? '#8cff54' : '#ffe45e');
+  }
+}
+
+// Target reticle on the street matching charge depth (dashed line UP from parapet!)
+function drawAimReticle(t) {
+  if (!state.charging && !state.fireQueued) return;
+  const c = state.fireQueued ? state.queuedCharge : state.charge;
+  const ly = chargeToLandY(c);
+  const lx = Math.round(state.px);
+  const pulse = Math.sin(t * 18) > 0 ? 1 : 0;
+  const r = Math.round((tune.spit_radius * (state.megaReady ? tune.mega_radius_mult : 1)) + pulse);
+  const col = state.megaReady ? '#7dff47' : '#ffffff';
+  for (let y = PARAPET_Y; y > ly + r; y -= 6) {
+    pRect(lx, y - 3, 1, 3, state.megaReady ? 'rgba(125,255,71,0.55)' : 'rgba(255,255,255,0.45)');
+  }
+  pLine(lx - r, ly, lx, ly - Math.round(r * 0.65), col);
+  pLine(lx, ly - Math.round(r * 0.65), lx + r, ly, col);
+  pLine(lx + r, ly, lx, ly + Math.round(r * 0.65), col);
+  pLine(lx, ly + Math.round(r * 0.65), lx - r, ly, col);
+  pRect(lx, ly, 1, 1, col);
+}
+
+function drawHudIcons() {
+  const mx = 148, my = 11;
+  pRect(mx - 4, my - 2, 2, 4, '#eef2f5');
+  pPoly([[mx - 2, my - 2], [mx + 1, my - 4], [mx + 1, my + 4], [mx - 2, my + 2]], '#eef2f5');
+  if (muted) {
+    pLine(mx + 2, my - 3, mx + 6, my + 3, '#ff6b6b');
+    pLine(mx + 2, my + 3, mx + 6, my - 3, '#ff6b6b');
+  } else {
+    pRect(mx + 3, my - 2, 1, 4, '#8cff54');
+    pRect(mx + 5, my - 3, 1, 6, '#8cff54');
+  }
+  const px = 168, py = 11;
+  pRect(px - 3, py - 4, 2, 8, '#eef2f5');
+  pRect(px + 1, py - 4, 2, 8, '#eef2f5');
+}
+
+// ---- Update Logic -----------------------------------------------------------------------
+function updatePlay(dt) {
+  if (pressed('KeyP') || pressed('Escape')) {
+    stopChargeSound();
+    scene = 'pause';
+    return;
+  }
+
+  state.t += dt;
+  state.timeLeft = Math.max(0, state.timeLeft - dt);
+  if (sensor.toastTimer > 0) sensor.toastTimer -= dt;
+  if (state.bubbleTimer > 0) state.bubbleTimer -= dt;
+  if (state.screenShake > 0) state.screenShake = Math.max(0, state.screenShake - dt * 18);
+  if (state.megaFlash > 0) state.megaFlash -= dt;
+
+  // Flush queued spit immediately once fire-rate cooldown expires!
+  if (state.fireQueued && state.t - state.lastFireTime >= tune.min_fire_interval) {
+    const qc = state.queuedCharge;
+    state.fireQueued = false;
+    launchSpit(qc);
+  }
+
+  // 1. Movement: Keyboard OR Tilt OR Pointer drag
+  let moveDir = 0;
+  if (down.has('ArrowLeft') || down.has('KeyA')) moveDir -= 1;
+  if (down.has('ArrowRight') || down.has('KeyD')) moveDir += 1;
+
+  if (moveDir === 0 && sensor.tiltAvail) {
+    const g = sensor.tiltGamma;
+    const dz = tune.tilt_deadzone;
+    if (Math.abs(g) > dz) {
+      const sign = g > 0 ? 1 : -1;
+      const frac = Math.min(1, (Math.abs(g) - dz) / Math.max(4, tune.tilt_max_angle - dz));
+      moveDir = sign * (0.28 + 0.72 * frac);
+    }
+  }
+
+  if (moveDir === 0 && pointer.active && pointer.draggingPlayer) {
+    const diff = pointer.x - state.px;
+    if (Math.abs(diff) > 3) {
+      moveDir = Math.max(-1, Math.min(1, diff / 14));
+    }
+  }
+
+  const spd = tune.player_speed * ACTIVE_CHAR.moveSpeedMult;
+  state.pvx = moveDir * spd;
+  state.px = Math.max(ROOF_MIN_X, Math.min(ROOF_MAX_X, state.px + state.pvx * dt));
+  if (Math.abs(moveDir) > 0.08) {
+    state.facing = moveDir > 0 ? 1 : -1;
+    startlePigeons(state.px, 16);
+  }
+
+  // 2. Mic Envelope ("卡~~~" charge, "配！" burst or 250ms silence fire)
+  if (sensor.micAvail) {
+    const rms = readMicRms();
+    sensor.micRms = rms;
+    const mult = SENS_LEVELS[sensIdx].mult;
+    const thresh = tune.mic_threshold * mult;
+
+    if (!state.charging && !state.fireQueued && rms >= thresh) {
+      startCharge('mic');
+      sensor.micActiveCharge = true;
+      sensor.micRunningAvg = rms;
+      sensor.micPeak = rms;
+      sensor.micSilentMs = 0;
+    } else if (state.charging && state.chargeSource === 'mic') {
+      sensor.micRunningAvg = sensor.micRunningAvg * 0.9 + rms * 0.1;
+      if (rms > sensor.micPeak) sensor.micPeak = rms;
+
+      const burstHit = sensor.micPeak >= Math.max(thresh * tune.mic_burst_ratio, sensor.micRunningAvg * tune.mic_burst_ratio);
+      if (burstHit && rms < sensor.micPeak * 0.58 && state.charge > 0.14) {
+        fireSpit();
+      } else if (rms < thresh * 0.72) {
+        sensor.micSilentMs += dt * 1000;
+        if (sensor.micSilentMs >= tune.mic_release_ms) {
+          fireSpit();
+        }
+      } else {
+        sensor.micSilentMs = 0;
+      }
+    }
+  }
+
+  // 3. Fallback keyboard charge (Space hold / release — allowed immediately after spitting!)
+  if (pressed('Space') && !state.charging && !state.fireQueued) {
+    startCharge('key');
+  }
+  if (state.charging) {
+    state.charge = Math.min(1, state.charge + (dt / Math.max(0.2, tune.charge_duration)) * ACTIVE_CHAR.chargeSpeedMult);
+    updateChargeSound(state.charge, state.megaReady);
+  }
+
+  // 4. Student animation states
+  if (state.animTimer > 0) {
+    state.animTimer -= dt;
+    if (state.animTimer <= 0 && !state.charging && !state.fireQueued) state.animState = 'idle';
+  }
+  if (state.charging || state.fireQueued) {
+    state.animState = 'charge';
+  } else if (state.animTimer <= 0) {
+    if (Math.abs(state.pvx) > 10) {
+      state.animState = 'move';
+      state.nosePicking = false;
+    } else {
+      state.animState = 'idle';
+      state.nosePickTimer -= dt;
+      if (state.nosePickTimer <= 0) {
+        state.nosePicking = !state.nosePicking;
+        state.nosePickTimer = state.nosePicking ? 1.5 : (1.6 + rng() * 2.2);
+      }
+    }
+  }
+
+  // 5. Pigeons (startleable rooftop easter egg, no score)
+  for (const p of state.pigeons) {
+    if (p.state === 'flying') {
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.z = Math.min(35, p.z + p.vz * dt);
+      p.returnTimer -= dt;
+      if (p.returnTimer <= 0) {
+        p.state = 'perched';
+        p.x = p.homeX;
+        p.y = p.homeY;
+        p.z = 0;
+      }
+    }
+  }
+
+  // 6. Spawning & Difficulty Ramp
+  state.spawnTimer -= dt;
+  if (state.spawnTimer <= 0) {
+    spawnTarget();
+    const prog = 1 - state.timeLeft / Math.max(1, tune.round_duration);
+    const interval = tune.spawn_interval_start + prog * (tune.spawn_interval_end - tune.spawn_interval_start);
+    state.spawnTimer = Math.max(0.45, interval * (0.82 + rng() * 0.36));
+  }
+
+  // 7. Targets update (calmer pace!)
+  for (let i = state.targets.length - 1; i >= 0; i--) {
+    const tg = state.targets[i];
+    if (tg.hit) tg.hitTimer += dt;
+    if (tg.hornWave > 0) tg.hornWave -= dt;
+
+    if (tg.type === 'squirrel' && !tg.hit) {
+      tg.aiTimer -= dt;
+      if (tg.aiTimer <= 0) {
+        const roll = rng();
+        if (roll < 0.38) {
+          tg.aiPaused = true;
+          tg.aiTimer = 0.5 + rng() * 0.6;
+        } else if (roll < 0.66) {
+          tg.aiPaused = false;
+          tg.dir *= -1;
+          tg.vx = tg.dir * tg.baseSpeed * 1.05;
+          tg.aiTimer = 0.9 + rng() * 1.1;
+        } else {
+          tg.aiPaused = false;
+          tg.vx = tg.dir * tg.baseSpeed * (0.9 + rng() * 0.3);
+          tg.aiTimer = 1.0 + rng() * 1.2;
+        }
+      }
+      if (!tg.aiPaused) tg.x += tg.vx * dt;
+    } else if (tg.type === 'plane') {
+      tg.x += tg.vx * (tg.hit ? 0.55 : 1) * dt;
+      if (tg.hit) {
+        tg.fallVz -= 44 * dt;
+        tg.fallZ = Math.max(0, tg.fallZ + tg.fallVz * dt);
+        tg.y += 12 * dt;
+      } else {
+        tg.y = tg.baseY + Math.sin(state.t * 2.4 + tg.phase) * 6;
+      }
+    } else {
+      tg.x += tg.vx * dt;
+    }
+
+    if (tg.x < -42 || tg.x > PW + 42 || tg.hitTimer > 2.6) {
+      state.targets.splice(i, 1);
+    }
+  }
+
+  // 8. Spitballs update
+  for (let i = state.spits.length - 1; i >= 0; i--) {
+    const sp = state.spits[i];
+    sp.t += dt;
+    if (sp.t >= sp.dur && !sp.resolved) {
+      sp.resolved = true;
+      resolveSpitImpact(sp);
+      state.spits.splice(i, 1);
+    }
+  }
+
+  // 9. Splats, particles & score popups
+  for (let i = state.splats.length - 1; i >= 0; i--) {
+    state.splats[i].life -= dt;
+    if (state.splats[i].life <= 0) state.splats.splice(i, 1);
+  }
+  for (let i = state.particles.length - 1; i >= 0; i--) {
+    const pt = state.particles[i];
+    pt.x += pt.vx * dt;
+    pt.y += pt.vy * dt;
+    if (pt.gravity) pt.vy += pt.gravity * dt;
+    pt.life -= dt;
+    if (pt.life <= 0) state.particles.splice(i, 1);
+  }
+  for (let i = state.popups.length - 1; i >= 0; i--) {
+    const pp = state.popups[i];
+    pp.y -= 16 * dt;
+    pp.life -= dt;
+    if (pp.life <= 0) state.popups.splice(i, 1);
+  }
+
+  // 10. Round end -> Results
+  if (state.timeLeft <= 0) {
+    stopChargeSound();
+    if (state.score > BEST_REF.value) {
+      BEST_REF.value = state.score;
+      state.best = state.score;
+      state.isNewBest = true;
+      saveBest(state.score);
+    }
+    const acc = state.shots > 0 ? Math.round((state.hits / state.shots) * 100) : 0;
+    state.gained = `${state.score} 分 · 命中率 ${acc}%`;
+    sfxEnd(state.isNewBest);
+    scene = 'results';
+  }
+}
+
+// ---- Drawing Play & Overlays ------------------------------------------------------------
+function drawPlayWorld(t) {
+  pctx.save();
+  if (state.screenShake > 0.1) {
+    const sx = Math.round(Math.sin(t * 95) * state.screenShake);
+    const sy = Math.round(Math.cos(t * 88) * state.screenShake);
+    pctx.translate(sx, sy);
+  }
+
+  drawSceneBackground(t);
+
+  // Ground splats beneath targets
+  for (const s of state.splats) drawSplat(s);
+
+  // Aim reticle when charging or queued
+  drawAimReticle(t);
+
+  // Targets sorted by Y depth (top/far drawn first -> near drawn over)
+  const sorted = state.targets.slice().sort((a, b) => a.y - b.y);
+  for (const tg of sorted) drawTarget(tg, t);
+
+  // Perched pigeons on parapet / water tank
+  for (const p of state.pigeons) {
+    if (p.state === 'perched') drawPigeon(p, t);
+  }
+
+  // Spitballs mid-flight (behind student head at launch? Draw after parapet, before student hands!)
+  for (const sp of state.spits) drawSpit(sp);
+
+  // Half-body POV Protagonist standing in bottom foreground cropped at PH=320!
+  drawStudentPOV(
+    state.px, PH + 2,
+    state.animState, t,
+    state.fireQueued ? state.queuedCharge : state.charge,
+    state.megaReady,
+    state.facing, state.nosePicking
+  );
+
+  // Airborne startled pigeons
+  for (const p of state.pigeons) {
+    if (p.state === 'flying') drawPigeon(p, t);
+  }
+
+  // Particles
+  for (const pt of state.particles) {
+    pRect(pt.x, pt.y, pt.size || 1, pt.size || 1, pt.c);
+  }
+
+  // Throat/Phlegm charge gauge on right margin
+  drawChargeGauge(t);
+
+  // Top HUD bar background & crisp pixel icons
+  pRect(0, 0, PW, HUD_H, '#141720');
+  pRect(0, HUD_H - 2, PW, 1, '#323a4d');
+  pRect(0, HUD_H - 1, PW, 1, '#0b0d12');
+  // Mega-Loogie mini progress bar in HUD
+  pRect(63, 14, 40, 6, '#0b0d12');
+  pRect(64, 15, 38, 4, '#252b3b');
+  const mRatio = state.megaReady ? 1 : state.megaCharge / Math.max(1, tune.mega_hits_needed);
+  pRect(65, 16, Math.round(36 * mRatio), 2, state.megaReady ? '#8cff54' : '#4ce632');
+  drawHudIcons();
+
+  pctx.restore();
+  blit();
+
+  // ---- Crisp High-Res Traditional Chinese HUD & Popups ----
+  const tCol = state.timeLeft <= 10 ? '#ff6b6b' : '#ffffff';
+  text(`${Math.ceil(state.timeLeft)}s`, 16, 32, 30, tCol, 'left', '900', '#0b0d12', 4);
+  text(`${state.score}分`, 108, 28, 24, '#ffe45e', 'left', '900', '#0b0d12', 4);
+  text(
+    state.megaReady ? '綠痰就緒!' : `綠痰 ${state.megaCharge}/${tune.mega_hits_needed}`,
+    190, 24, 17, state.megaReady ? '#8cff54' : '#a8e69a', 'left', '700'
+  );
+  // Crisp label above throat gauge
+  text('痰量', 511, 162, 14, state.megaReady ? '#8cff54' : '#eef4fa', 'center', '900', '#0b0d12', 3);
+
+  // Sensitivity pill button
+  panel(UI_BTNS.hudSens.x, UI_BTNS.hudSens.y, UI_BTNS.hudSens.w, UI_BTNS.hudSens.h, '#283147', '#0e1018', '#424e6e');
+  text(`靈敏:${SENS_LEVELS[sensIdx].label}`, 378, 32, 16, '#eef2f5', 'center', '700');
+
+  // Speech bubble beside foreground student's head
+  if (state.bubbleTimer > 0 && state.bubbleText) {
+    const bx = Math.max(76, Math.min(W - 108, state.px * SCALE + 92));
+    const by = 740;
+    panel(bx - 56, by - 20, 112, 40, state.megaReady ? '#dfffe0' : '#fffdf0', '#141720');
+    text(state.bubbleText, bx, by + 1, 19, state.megaReady ? '#228019' : '#b82525', 'center', '900');
+  }
+
+  // Score popups in crisp high-contrast text
+  for (const pp of state.popups) {
+    const alpha = Math.min(1, pp.life / 0.4);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    text(pp.text, pp.x * SCALE, pp.y * SCALE, pp.big ? 30 : 24, pp.c, 'center', '900', '#141720', 5);
+    ctx.restore();
+  }
+
+  // Brief non-blocking sensor / fallback toast placed near top (never covers POV student!)
+  if (sensor.toastTimer > 0 && sensor.toastText) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, sensor.toastTimer / 0.5);
+    panel(34, 72, W - 68, 44, 'rgba(18,22,34,0.92)', '#505c7a');
+    text(sensor.toastText, W / 2, 94, 16, '#eef2f5', 'center', '700');
+    ctx.restore();
+  }
+
+  // Flash badge when Mega-Loogie becomes armed
+  if (state.megaFlash > 0 && Math.floor(t * 10) % 2 === 0) {
+    text('綠色濃痰 ON! 雙倍分!', W / 2, 340, 28, '#8cff54', 'center', '900', '#141720', 6);
+  }
+}
+
+// ---- Scenes -----------------------------------------------------------------------------
+const scenes = {
+  figures: {
+    update(dt) { state.t += dt; },
+    draw() {
+      const t = state.t;
+      pRect(0, 0, PW, PH, '#202636');
+      pRect(0, 0, PW, 26, '#141720');
+      pRect(0, 25, PW, 1, '#4c5773');
+      const boxes = [
+        [8, 34, 78, 86], [94, 34, 78, 86],
+        [8, 128, 78, 56], [94, 128, 78, 56],
+        [8, 192, 78, 54], [94, 192, 78, 54],
+        [8, 254, 78, 56], [94, 254, 78, 56]
+      ];
+      for (const [bx, by, bw, bh] of boxes) {
+        pRect(bx, by, bw, bh, '#2a3247');
+        pRect(bx, by, bw, 1, '#465270');
+      }
+      // 1. Half-body POV student normal (clipped above label line)
+      pctx.save();
+      pctx.beginPath(); pctx.rect(9, 35, 76, 68); pctx.clip();
+      drawStudentPOV(47, 128, 'idle', t, 0, false, 1, true);
+      pctx.restore();
+      // 2. Half-body POV student Mega green charging
+      pctx.save();
+      pctx.beginPath(); pctx.rect(95, 35, 76, 68); pctx.clip();
+      drawStudentPOV(133, 128, 'charge', t, 0.9, true, 1, false);
+      pctx.restore();
+      // 3. Principal (1pt)
+      drawTarget({ type: 'principal', x: 47, y: 158, dir: 1, hit: false, hitMega: false, phase: 0, colorVar: 0 }, t);
+      // 4. Cyclist (2pt)
+      drawTarget({ type: 'cyclist', x: 133, y: 158, dir: 1, hit: false, hitMega: false, phase: 0, colorVar: 0 }, t);
+      // 5. Squirrel (5pt)
+      drawTarget({ type: 'squirrel', x: 47, y: 222, dir: 1, hit: false, hitMega: false, aiPaused: false, phase: 0, colorVar: 0 }, t);
+      // 6. Paper Airplane (7pt)
+      drawTarget({ type: 'plane', x: 133, y: 226, baseY: 226, fallZ: 10, dir: 1, hit: false, hitMega: false, phase: 0, colorVar: 0 }, t);
+      // 7. Car (10pt)
+      drawTarget({ type: 'car', x: 47, y: 282, dir: 1, hit: false, hitMega: false, phase: 0, colorVar: 0, hornWave: 0 }, t);
+      // 8. White normal spit vs giant green Mega spit!
+      drawSplat({ x: 115, y: 278, r: 6, mega: false, life: 4, maxLife: 4, seed: 12 });
+      drawSplat({ x: 147, y: 278, r: 12, mega: true, life: 4, maxLife: 4, seed: 33 });
+
+      blit();
+      text('角色與目標圖鑑（POV半身／白痰vs綠濃痰）', W / 2, 38, 20, '#ffe45e', 'center', '900', '#0b0d12', 4);
+      const labels = [
+        ['主角：阿豪 (POV)', 141, 336],
+        ['阿豪 (綠痰集氣)', 399, 336],
+        ['校長路人 · 1分', 141, 530],
+        ['腳踏車 · 2分', 399, 530],
+        ['松鼠 · 5分', 141, 718],
+        ['紙飛機 · 7分', 399, 718],
+        ['汽車 · 10分', 141, 908],
+        ['白痰 vs 雙倍綠痰', 399, 908]
+      ];
+      for (const [lbl, lx, ly] of labels) {
+        text(lbl, lx, ly, 17, '#eef2f5', 'center', '700', '#141720', 3);
+      }
+    }
+  },
+
+  title: {
+    update(dt) {
+      state.t += dt;
+      state.nosePickTimer -= dt;
+      if (state.nosePickTimer <= 0) {
+        state.nosePicking = !state.nosePicking;
+        state.nosePickTimer = state.nosePicking ? 1.4 : 1.8;
+      }
+      if (pressed('Enter') || pressed('Space')) {
+        requestSensorsAndStart();
+      }
+    },
+    draw() {
+      const t = state.t;
+      // Live bottom-POV vista with half-body nose-picking student visible beneath title card!
+      drawSceneBackground(t);
+      drawTarget({ type: 'principal', x: ((t * 14) % 160) + 10, y: 176, dir: 1, hit: false, hitMega: false, phase: 0, colorVar: 0 }, t);
+      drawTarget({ type: 'car', x: 180 - ((t * 36) % 210), y: 84, dir: -1, hit: false, hitMega: false, phase: 1, colorVar: 1, hornWave: 0 }, t);
+      drawPigeon(state.pigeons[0], t);
+      drawPigeon(state.pigeons[1], t);
+      drawPigeon(state.pigeons[2], t);
+      drawStudentPOV(90, PH + 2, 'idle', t, 0, false, 1, state.nosePicking);
+      blit();
+
+      // Translucent dim band covering ONLY upper area so bottom half-body POV student shines through!
+      ctx.fillStyle = 'rgba(12,15,24,0.52)';
+      ctx.fillRect(0, 0, W, 686);
+
+      // Title banner
+      panel(36, 42, W - 72, 114, '#1b2236', '#0b0d12', '#e85b3a');
+      text('卡~~~配！', W / 2, 82, 48, '#ffe45e', 'center', '900', '#0b0d12', 6);
+      text('屋頂吐痰大賽', W / 2, 130, 32, '#8cff54', 'center', '900', '#0b0d12', 5);
+
+      // Concise Controls Box
+      panel(36, 174, W - 72, 152, 'rgba(20,25,40,0.92)', '#0b0d12', '#4c5773');
+      CONTROLS.forEach((line, i) => {
+        text(line, W / 2, 202 + i * 32, 17, i < 3 ? '#eef2f5' : '#9eb0cc', 'center', '700');
+      });
+
+      // Mic Sensitivity Selector
+      text('麥克風靈敏度', W / 2, 396, 16, '#cfd8e6', 'center', '700');
+      UI_BTNS.titleSens.forEach(sb => {
+        const active = sensIdx === sb.idx;
+        panel(sb.x, sb.y, sb.w, sb.h, active ? '#4ce632' : '#283147', '#0b0d12', active ? '#bfff7a' : '#424e6e');
+        text(SENS_LEVELS[sb.idx].label, sb.x + sb.w / 2, sb.y + sb.h / 2 + 1, 20, active ? '#0d1a0d' : '#eef2f5', 'center', '900');
+      });
+
+      // Big Start Button
+      const pulse = Math.sin(t * 6) > 0;
+      panel(UI_BTNS.titleStart.x, UI_BTNS.titleStart.y, UI_BTNS.titleStart.w, UI_BTNS.titleStart.h, pulse ? '#ffde4d' : '#f0c424', '#0b0d12', '#fff7b8');
+      text('開始遊戲', W / 2, UI_BTNS.titleStart.y + 40, 34, '#141720', 'center', '900');
+
+      // High Score & Privacy Assurance on subtle dark backing so facade windows never clash
+      panel(42, 588, W - 84, 96, 'rgba(14,18,28,0.86)', '#0b0d12', '#4c5773');
+      text(`最高分：${BEST_REF.value}`, W / 2, 610, 22, '#ffe45e', 'center', '900', '#0b0d12', 4);
+      text('本機即時分析音量，不收集、不上傳任何音訊資料', W / 2, 642, 15, '#d5e0f0', 'center', '700');
+      text('Enter / 空白鍵 / 點擊開始', W / 2, 668, 14, '#a6b6cc', 'center', '700');
+    }
+  },
+
+  play: {
+    update: updatePlay,
+    draw() { drawPlayWorld(state.t); }
+  },
+
+  pause: {
+    update() {
+      if (pressed('KeyP') || pressed('Escape')) scene = 'play';
+      if (pressed('KeyR')) { reset(); scene = 'play'; }
+    },
+    draw() {
+      drawPlayWorld(state.t);
+      ctx.fillStyle = 'rgba(10,13,22,0.68)';
+      ctx.fillRect(0, 0, W, H);
+      panel(90, 290, W - 180, 380, '#1b2236', '#0b0d12', '#ffe45e');
+      text('暫停中', W / 2, 344, 40, '#ffe45e', 'center', '900', '#0b0d12', 5);
+      panel(UI_BTNS.pauseResume.x, UI_BTNS.pauseResume.y, UI_BTNS.pauseResume.w, UI_BTNS.pauseResume.h, '#4ce632', '#0b0d12', '#bfff7a');
+      text('繼續遊戲 (P)', W / 2, UI_BTNS.pauseResume.y + 37, 24, '#0d1a0d', 'center', '900');
+      panel(UI_BTNS.pauseRestart.x, UI_BTNS.pauseRestart.y, UI_BTNS.pauseRestart.w, UI_BTNS.pauseRestart.h, '#384666', '#0b0d12', '#5b6e99');
+      text('重新開始 (R)', W / 2, UI_BTNS.pauseRestart.y + 34, 22, '#eef2f5', 'center', '700');
+      panel(UI_BTNS.pauseSens.x, UI_BTNS.pauseSens.y, UI_BTNS.pauseSens.w, UI_BTNS.pauseSens.h, '#283147', '#0b0d12');
+      text(`靈敏:${SENS_LEVELS[sensIdx].label}`, UI_BTNS.pauseSens.x + 66, UI_BTNS.pauseSens.y + 29, 18, '#eef2f5', 'center', '700');
+      panel(UI_BTNS.pauseMute.x, UI_BTNS.pauseMute.y, UI_BTNS.pauseMute.w, UI_BTNS.pauseMute.h, '#283147', '#0b0d12');
+      text(muted ? '已靜音 (M)' : '音效開 (M)', UI_BTNS.pauseMute.x + 66, UI_BTNS.pauseMute.y + 29, 18, '#eef2f5', 'center', '700');
+    }
+  },
+
+  results: {
+    update(dt) {
+      state.t += dt;
+      if (pressed('Enter') || pressed('Space') || pressed('KeyR')) {
+        reset();
+        scene = 'play';
+      } else if (pressed('Escape') || pressed('Backspace')) {
+        reset();
+        scene = 'title';
+      }
+    },
+    draw() {
+      const t = state.t;
+      drawPlayWorld(t);
+      ctx.fillStyle = 'rgba(10,13,22,0.72)';
+      ctx.fillRect(0, 0, W, H);
+
+      panel(46, 176, W - 92, 668, '#1b2236', '#0b0d12', state.isNewBest ? '#8cff54' : '#ffe45e');
+      text('時間到！', W / 2, 238, 44, '#ffe45e', 'center', '900', '#0b0d12', 5);
+
+      if (state.isNewBest && Math.floor(t * 6) % 2 === 0) {
+        panel(126, 282, W - 252, 42, '#4ce632', '#0b0d12');
+        text('刷新最高紀錄！', W / 2, 304, 22, '#0d1a0d', 'center', '900');
+      }
+
+      text(`${state.score}`, W / 2, 392, 72, '#8cff54', 'center', '900', '#0b0d12', 6);
+      text('總分', W / 2, 444, 20, '#b8c4d9', 'center', '700');
+
+      const acc = state.shots > 0 ? Math.round((state.hits / state.shots) * 100) : 0;
+      const farText = state.farthestMeters > 0 ? `${state.farthestMeters.toFixed(1)}m` : '--';
+
+      panel(82, 480, W - 164, 152, '#262f47', '#0b0d12');
+      text(`命中率：${acc}% (${state.hits}/${state.shots})`, W / 2, 518, 21, '#eef2f5', 'center', '700');
+      text(`最遠一發：${farText}`, W / 2, 558, 21, '#eef2f5', 'center', '700');
+      text(`歷史最高分：${BEST_REF.value}`, W / 2, 598, 22, '#ffe45e', 'center', '900');
+
+      // Primary button: Play Again
+      panel(UI_BTNS.resultsAgain.x, UI_BTNS.resultsAgain.y, UI_BTNS.resultsAgain.w, UI_BTNS.resultsAgain.h, '#ffde4d', '#0b0d12', '#fff7b8');
+      text('再來一局 (Enter)', W / 2, UI_BTNS.resultsAgain.y + 37, 28, '#141720', 'center', '900');
+
+      // Secondary button: Return to Title Screen
+      panel(UI_BTNS.resultsTitle.x, UI_BTNS.resultsTitle.y, UI_BTNS.resultsTitle.w, UI_BTNS.resultsTitle.h, '#384666', '#0b0d12', '#5b6e99');
+      text('回待機畫面 (Esc)', W / 2, UI_BTNS.resultsTitle.y + 33, 24, '#eef2f5', 'center', '700');
+    }
+  }
+};
+
+// ---- Loop: fixed step, frame time clamped -----------------------------------------------
+function step() {
+  if (pressed('KeyM')) { setMuted(!muted); hit.delete('KeyM'); }
+  scenes[scene].update(STEP);
+  hit.clear();
+}
+let last, acc = 0, ALPHA = 1;
+function tick() {
+  const now = clock.now();
+  acc += Math.min(now - last, 0.25);
+  last = now;
+  while (acc >= STEP) { step(); acc -= STEP; }
+  ALPHA = acc / STEP;
+  drawFrame();
+}
+function drawFrame() { scenes[scene].draw(); }
+function frame() { tick(); requestAnimationFrame(frame); }
+function timer() { if (document.visibilityState === 'visible' && clock.now() - last > 0.1) tick(); }
+
+// ---- Check Hooks (?manual=1 stops the loop) ---------------------------------------------
+window.game = {
+  get scene() { return scene; },
+  get state() { return state; },
+  press(code) { hit.add(code); },
+  hold(code, on) { on ? down.add(code) : down.delete(code); },
+  get events() { return events; },
+  step(n = 1, draw = true, alpha = 1) {
+    for (let i = 0; i < n; i++) step();
+    if (draw) { ALPHA = alpha; drawFrame(); }
+  }
+};
+
+reset();
+scene = scenes[params.get('scene')] ? params.get('scene') : 'title';
+last = clock.now();
+if (params.get('manual') === '1') drawFrame();
+else { requestAnimationFrame(frame); setInterval(timer, 50); }
+</script>
+</body>
+</html>
